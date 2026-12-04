@@ -1574,7 +1574,9 @@ class MainWindow(tk.Tk):
             self._notify(f"已将 {count} 条录音加入上传队列")
 
     def _delete(self, recording: Recording) -> None:
-        if not messagebox.askyesno(
+        # 用 askokcancel（带“取消”按钮）而不是 askyesno：Windows 上只有带
+        # Cancel 按钮的对话框才会把 Esc 当成取消，askyesno 按 Esc 无反应。
+        if not messagebox.askokcancel(
             "删除录音",
             "将同时删除本机和阿里云 OSS 上的文件，其他设备下次同步时也会删除。"
             "确定删除吗？",
