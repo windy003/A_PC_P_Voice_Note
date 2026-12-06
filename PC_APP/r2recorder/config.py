@@ -13,6 +13,8 @@ from urllib.parse import quote
 from .paths import ENV_EXAMPLE_PATH, ENV_PATH
 
 DEFAULT_PREFIX = "recordings/"
+# 生活（非代码）录音放在 Bucket 根目录的 non-coding 文件夹，与代码录音完全分开。
+NON_CODING_PREFIX = "non-coding/"
 
 KEY_ENDPOINT = "OSS_ENDPOINT"
 KEY_REGION = "OSS_REGION"
@@ -257,8 +259,33 @@ class OSSConfig:
             prefix += "/"
         return prefix
 
-    def object_key_for(self, file_name: str) -> str:
-        return self.normalized_prefix + file_name
+    @property
+    def non_coding_prefix(self) -> str:
+        """生活（非代码）录音的对象前缀：Bucket 根目录的 non-coding/。"""
+        return NON_CODING_PREFIX
+
+    @property
+    def legacy_non_coding_prefix(self) -> str:
+        """旧版本曾把生活录音放在代码前缀下的 non-coding/ 子文件夹。"""
+        return self.normalized_prefix + NON_CODING_PREFIX
+
+    def prefix_for(self, *, non_coding: bool = False) -> str:
+        return self.non_coding_prefix if non_coding else self.normalized_prefix
+
+    def is_known_prefix(
+        self,
+        prefix: str | None,
+        *,
+        non_coding: bool = False,
+    ) -> bool:
+        """判断记录中的前缀是否属于当前存储配置。"""
+        if non_coding:
+            # 同时兼容旧的 recordings/non-coding/ 位置，避免重复上传。
+            return prefix in (self.non_coding_prefix, self.legacy_non_coding_prefix)
+        return prefix == self.normalized_prefix
+
+    def object_key_for(self, file_name: str, *, non_coding: bool = False) -> str:
+        return self.prefix_for(non_coding=non_coding) + file_name
 
     def public_url_for(self, object_key: str) -> str | None:
         base = self.public_base_url.strip().rstrip("/")

@@ -37,6 +37,10 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".BrowseActivity"
+            android:exported="false" />
+
         <service
             android:name=".RecordingService"
             android:exported="false"

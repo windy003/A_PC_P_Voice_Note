@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import com.example.r2recorder.R
+import com.example.r2recorder.data.CategorySelection
 import com.example.r2recorder.data.RecordingRepository
 
 object Toasts {
@@ -22,14 +23,15 @@ object Toasts {
         }
     }
 
-    /** 在提示末尾追加当前录音总数；已经带有总数的不重复追加。 */
+    /** 在提示末尾追加当前子标签的录音总数；已经带有总数的不重复追加。 */
     fun withTotalCount(context: Context, message: String): String {
         if (message.contains(TOTAL_SUFFIX_MARK) && message.trimEnd().endsWith("条")) {
             return message
         }
         val appContext = context.applicationContext
         val total = try {
-            RecordingRepository.get(appContext).snapshot().size
+            val active = CategorySelection.active
+            RecordingRepository.get(appContext).snapshot().count { it.category == active }
         } catch (_: Exception) {
             return message
         }

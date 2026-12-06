@@ -16,6 +16,8 @@ from typing import Callable
 from .. import __version__, audio, formats
 from ..config import read_config
 from ..hotkey import (
+    NON_CODING_HOTKEY_ID,
+    NON_CODING_HOTKEY_SPEC,
     SHOW_HOTKEY_ID,
     GlobalHotkey,
     HotkeySpec,
@@ -23,6 +25,7 @@ from ..hotkey import (
 )
 from ..model import (
     Recording,
+    RecordingCategory,
     RecordingRepository,
     TranscriptStatus,
     UploadStatus,
@@ -110,6 +113,10 @@ class MainWindow(tk.Tk):
         self._tray_hint_shown = False
         self._sort_descending = False
         self._want_maximized = True
+        self._active_category = RecordingCategory.CODING
+        self._recording_category: RecordingCategory | None = None
+        self._tab_buttons: dict[RecordingCategory, PillButton] = {}
+        self._known_records: dict[str, Recording] = {}
         self.restart_requested = False
         self._status_cache: dict[str, tuple[UploadStatus, str | None]] = {}
         self._last_sync_request = 0.0
@@ -149,9 +156,19 @@ class MainWindow(tk.Tk):
 
         self.hotkey = GlobalHotkey(self._on_global_hotkey)
         if self.hotkey.start():
-            logger.info("全局快捷键 F9 已启用")
+            logger.info("全局快捷键 F9（代码录音）已启用")
         else:
             logger.warning("全局快捷键 F9 不可用，F9 仅在窗口内有效")
+        self.non_coding_hotkey = GlobalHotkey(
+            self._on_non_coding_hotkey,
+            NON_CODING_HOTKEY_SPEC,
+            NON_CODING_HOTKEY_ID,
+            "生活录音快捷键",
+        )
+        if self.non_coding_hotkey.start():
+            logger.info("全局快捷键 F10（生活录音）已启用")
+        else:
+            logger.warning("全局快捷键 F10 不可用，F10 仅在窗口内有效")
 
         self._apply_show_hotkey(notify=False)
 
@@ -171,16 +188,16 @@ class MainWindow(tk.Tk):
         )
         if tray_started:
             hint = (
-                "OSS 录音机已在系统托盘运行 · 按 F9 开始录音，"
+                "OSS 录音机已在系统托盘运行 · 按 F9 录代码、F10 录生活，"
                 "双击托盘图标打开窗口"
             )
             if show_text:
                 hint = (
-                    "OSS 录音机已在系统托盘运行 · 按 F9 开始录音，"
+                    "OSS 录音机已在系统托盘运行 · 按 F9 录代码、F10 录生活，"
                     f"按 {show_text} 或双击托盘图标打开窗口"
                 )
         else:
-            hint = "按 F9 可在任意窗口开始 / 停止录音"
+            hint = "按 F9 录代码、F10 录生活，可在任意窗口开始 / 停止录音"
             if show_text:
                 hint += f"，按 {show_text} 显示窗口"
         self.after(600, lambda: self._notify(hint))
@@ -236,6 +253,26 @@ class MainWindow(tk.Tk):
             font=(UI_FONT, 9),
         )
         self.retry_all_link.pack(side="right", anchor="n", padx=(0, 10), pady=8)
+
+        # 分类标签页：代码录音 / 生活录音
+        tabbar = tk.Frame(self, bg=theme.surface)
+        tabbar.pack(fill="x", padx=24, pady=(10, 0))
+        for category in (RecordingCategory.CODING, RecordingCategory.NON_CODING):
+            button = PillButton(
+                tabbar,
+                category.label,
+                lambda c=category: self._set_active_category(c),
+                theme=theme,
+                width=150,
+                height=38,
+                radius=19,
+                font=(UI_FONT, 10, "bold"),
+            )
+            button.pack(side="left", padx=(0, 10))
+            self._tab_buttons[category] = button
+        self._update_tab_styles()
+        self.bind("<Control-Prior>", self._on_category_prev)
+        self.bind("<Control-Next>", self._on_category_next)
 
         # 配置提示条（未配置时显示）
         self.banner = tk.Frame(self, bg=theme.secondary_container)
@@ -383,7 +420,8 @@ class MainWindow(tk.Tk):
 
         self.toast = Toast(self, theme)
         self.global_toast = GlobalToast(self, theme)
-        self.bind("<F9>", self._on_hotkey)
+        self.bind("<F9>", self._on_f9_hotkey)
+        self.bind("<F10>", self._on_f10_hotkey)
         self.bind("<Configure>", self._on_window_configure, add="+")
         self.bind("<Map>", self._on_window_map, add="+")
 
@@ -674,7 +712,8 @@ class MainWindow(tk.Tk):
         text = (
             f"录音将以 {audio.recording_format_label()} 格式保存在本机，"
             "配置成功后自动上传到阿里云 OSS。"
-            "全局快捷键：F9 开始 / 停止"
+            "生活录音上传到 non-coding 文件夹。"
+            "全局快捷键：F9 代码录音 / F10 生活录音"
         )
         spec = self.show_hotkey_spec
         if spec is not None:
@@ -701,27 +740,51 @@ class MainWindow(tk.Tk):
     def _on_global_hotkey(self) -> None:
         if self._closed:
             return
-        logger.info("收到全局快捷键 F9")
-        self.post(self._toggle_recording)
+        logger.info("收到全局快捷键 F9（代码录音）")
+        self.post(lambda: self._toggle_recording(RecordingCategory.CODING))
 
-    def _on_hotkey(self, _event=None) -> str:
-        if self.hotkey.active:
+    def _on_non_coding_hotkey(self) -> None:
+        if self._closed:
+            return
+        logger.info("收到全局快捷键 F10（生活录音）")
+        self.post(lambda: self._toggle_recording(RecordingCategory.NON_CODING))
+
+    def _on_f9_hotkey(self, event=None) -> str:
+        return self._on_window_hotkey(
+            event, RecordingCategory.CODING, self.hotkey
+        )
+
+    def _on_f10_hotkey(self, event=None) -> str:
+        return self._on_window_hotkey(
+            event, RecordingCategory.NON_CODING, self.non_coding_hotkey
+        )
+
+    def _on_window_hotkey(
+        self,
+        _event,
+        category: RecordingCategory,
+        global_hotkey: GlobalHotkey,
+    ) -> str:
+        if global_hotkey.active:
             return "break"
         if self._settings_dialog is not None:
             return "break"
-        self._toggle_recording()
+        self._toggle_recording(category)
         return "break"
 
-    def _toggle_recording(self) -> None:
+    def _toggle_recording(
+        self,
+        category: RecordingCategory | None = None,
+    ) -> None:
         if self._record_busy:
             self._notify("正在保存录音，请稍候…")
             return
         if self.recorder.active:
             self._stop_recording()
         else:
-            self._start_recording()
+            self._start_recording(category or self._active_category)
 
-    def _start_recording(self) -> None:
+    def _start_recording(self, category: RecordingCategory) -> None:
         try:
             self.recorder.start()
         except audio.AudioError as exc:
@@ -733,9 +796,14 @@ class MainWindow(tk.Tk):
             self._notify(f"无法开始录音：{exc}", error=True, duration_ms=5000)
             return
 
-        logger.info("开始录音")
+        self._recording_category = category
+        if category is not self._active_category:
+            self._set_active_category(category)
+        logger.info("开始录音（%s）", category.label)
         theme = self.theme
-        self.status_label.configure(text="正在录音…", fg=theme.record_red)
+        self.status_label.configure(
+            text=f"正在录音（{category.label}）…", fg=theme.record_red
+        )
         self.timer_label.configure(text="00:00", fg=theme.on_surface)
         self.record_button.set_text("停止并保存")
         self.record_button.set_colors(
@@ -744,8 +812,9 @@ class MainWindow(tk.Tk):
             theme.on_record,
         )
         self.tray.set_recording(True)
+        started = f"开始录音（{category.label}）"
         self._notify(
-            "开始录音 · 按 F9 停止" if self._is_visible() else "开始录音"
+            started + " · 按 F9 或 F10 停止" if self._is_visible() else started
         )
         self._tick()
 
@@ -766,8 +835,10 @@ class MainWindow(tk.Tk):
 
     def _stop_recording(self) -> None:
         started_at_ms = self.recorder.started_at_ms
+        category = self._recording_category or self._active_category
+        self._recording_category = None
         data, samplerate, duration_ms = self.recorder.stop()
-        logger.info("停止录音，时长 %d ms", duration_ms)
+        logger.info("停止录音（%s），时长 %d ms", category.label, duration_ms)
         self.tray.set_recording(False)
         self._cancel_ticker()
         self.timer_label.configure(text=formats.duration(duration_ms))
@@ -780,14 +851,23 @@ class MainWindow(tk.Tk):
         self._set_record_busy(True)
         threading.Thread(
             target=self._save_worker,
-            args=(data, samplerate, duration_ms, started_at_ms),
+            args=(data, samplerate, duration_ms, started_at_ms, category),
             name="oss-save",
             daemon=True,
         ).start()
 
-    def _save_worker(self, data, samplerate: int, duration_ms: int, created_at: int) -> None:
+    def _save_worker(
+        self,
+        data,
+        samplerate: int,
+        duration_ms: int,
+        created_at: int,
+        category: RecordingCategory,
+    ) -> None:
         try:
-            recording = _write_recording(data, samplerate, duration_ms, created_at)
+            recording = _write_recording(
+                data, samplerate, duration_ms, created_at, category
+            )
         except Exception as exc:
             logger.exception("保存录音失败")
             self.post(lambda: self._on_save_failed(exc))
@@ -860,9 +940,16 @@ class MainWindow(tk.Tk):
 
     def _apply_transcript_update(self, items: list[Recording]) -> bool:
         """只有识别字段变化时就地刷新卡片，避免整个列表重建闪烁。"""
-        if not items and not self._list_cards:
-            return True
-        ordered = self._sort_recordings(items)
+        if set(self._known_records) != {item.id for item in items}:
+            return False
+        for item in items:
+            previous = self._known_records.get(item.id)
+            if previous is None or _without_transcript(previous) != _without_transcript(
+                item
+            ):
+                return False
+
+        ordered = self._visible_recordings(items)
         if [item.id for item in ordered] != [
             recording.id for recording, _card in self._list_cards
         ]:
@@ -878,21 +965,20 @@ class MainWindow(tk.Tk):
             "transcript_model",
             "transcript_updated_at",
         )
-        changed: list[Recording] = []
-        for item in ordered:
-            previous = current[item.id]
-            if _without_transcript(previous) != _without_transcript(item):
-                return False
+        changed = [
+            item
+            for item in ordered
             if any(
-                getattr(previous, field) != getattr(item, field)
+                getattr(current[item.id], field) != getattr(item, field)
                 for field in transcript_fields
-            ):
-                changed.append(item)
+            )
+        ]
 
         self._list_cards = [
             (item, card)
             for item, (_previous, card) in zip(ordered, self._list_cards)
         ]
+        self._known_records = {item.id: item for item in items}
         for item in changed:
             self._update_transcript_card(item)
         return True
@@ -931,7 +1017,9 @@ class MainWindow(tk.Tk):
     def _refresh_records(self, items: list[Recording]) -> None:
         if self._closed:
             return
-        ordered = self._sort_recordings(items)
+        ordered = self._visible_recordings(items)
+        self._known_records = {item.id: item for item in items}
+        self._update_tab_counts(items)
         previous_id = self._selected_id
         previous_index = self._selected_index
         position = self.scroll.view_position()
@@ -947,7 +1035,10 @@ class MainWindow(tk.Tk):
         if not ordered:
             tk.Label(
                 self.scroll.inner,
-                text="还没有录音\n点击上方按钮开始",
+                text=(
+                    f"还没有{self._active_category.label}\n"
+                    "点击上方按钮开始"
+                ),
                 font=(UI_FONT, 11),
                 fg=self.theme.on_surface_variant,
                 bg=self.theme.surface,
@@ -961,7 +1052,7 @@ class MainWindow(tk.Tk):
         self.scroll.canvas.yview_moveto(position)
         self._restore_list_selection(previous_id, previous_index)
         self._restore_play_progress()
-        self._notify_status_changes(ordered)
+        self._notify_status_changes(items)
 
     # ------------------------------------------------------------------ 列表键盘
     def _setup_list_keyboard(self) -> None:
@@ -1129,6 +1220,54 @@ class MainWindow(tk.Tk):
         except tk.TclError:
             pass
 
+    # ------------------------------------------------------------------ 分类标签
+    def _on_category_prev(self, _event=None) -> str:
+        return self._switch_category(-1)
+
+    def _on_category_next(self, _event=None) -> str:
+        return self._switch_category(1)
+
+    def _switch_category(self, step: int) -> str:
+        categories = list(RecordingCategory)
+        index = categories.index(self._active_category)
+        self._set_active_category(categories[(index + step) % len(categories)])
+        return "break"
+
+    def _set_active_category(self, category: RecordingCategory) -> None:
+        if category is self._active_category:
+            return
+        self._active_category = category
+        self._selected_id = None
+        self._selected_index = 0
+        self._update_tab_styles()
+        self._refresh_records(self.repository.snapshot())
+        self.scroll.scroll_to_top()
+
+    def _update_tab_styles(self) -> None:
+        theme = self.theme
+        for category, button in self._tab_buttons.items():
+            if category is self._active_category:
+                button.set_colors(
+                    theme.primary,
+                    theme.primary_hover,
+                    theme.on_primary,
+                    None,
+                )
+            else:
+                button.set_colors(
+                    theme.card,
+                    theme.secondary_container,
+                    theme.primary,
+                    theme.outline,
+                )
+
+    def _update_tab_counts(self, items: list[Recording]) -> None:
+        counts = {category: 0 for category in RecordingCategory}
+        for item in items:
+            counts[item.category] = counts.get(item.category, 0) + 1
+        for category, button in self._tab_buttons.items():
+            button.set_text(f"{category.label} · {counts[category]}")
+
     def _sort_label(self) -> str:
         return "时间倒序 ↓" if self._sort_descending else "时间正序 ↑"
 
@@ -1141,6 +1280,11 @@ class MainWindow(tk.Tk):
             )
 
         return sorted(items, key=sort_key, reverse=self._sort_descending)
+
+    def _visible_recordings(self, items: list[Recording]) -> list[Recording]:
+        return self._sort_recordings(
+            [item for item in items if item.category is self._active_category]
+        )
 
     def _toggle_sort(self) -> None:
         self._sort_descending = not self._sort_descending
@@ -1603,17 +1747,20 @@ class MainWindow(tk.Tk):
         )
         if was_remote:
             key = recording.object_key or read_config().object_key_for(
-                recording.file_name
+                recording.file_name,
+                non_coding=recording.category is RecordingCategory.NON_CODING,
             )
             label = formats.display_name(recording.created_at)
-            local_count = len(self.repository.snapshot())
+            local_count = self._local_count()
             self._notify(
                 f"本地删除成功，正在删除云端 · 本地 {local_count} 条",
                 include_total=False,
             )
-            self.sync_manager.delete_remote(key, label)
+            self.sync_manager.delete_remote(
+                key, label, recording.category
+            )
         else:
-            local_count = len(self.repository.snapshot())
+            local_count = self._local_count()
             self._notify(
                 f"本地删除成功（未上传过） · 本地 {local_count} 条",
                 include_total=False,
@@ -1655,13 +1802,21 @@ class MainWindow(tk.Tk):
                 pass
 
     def _with_total_count(self, text: str) -> str:
-        """在所有提示末尾附带当前录音总数。"""
+        """在提示末尾附带当前分类（子标签）的录音总数。"""
         try:
-            total = len(self.repository.snapshot())
+            total = self._local_count()
         except Exception:
             logger.debug("读取录音总数失败", exc_info=True)
             return text
         return f"{text} · 共 {total} 条"
+
+    def _local_count(self) -> int:
+        """当前子标签中的录音条数。"""
+        return sum(
+            1
+            for item in self.repository.snapshot()
+            if item.category is self._active_category
+        )
 
     def _show_from_tray(self, *, trigger_sync: bool = True) -> None:
         if self._closed:
@@ -1780,6 +1935,7 @@ class MainWindow(tk.Tk):
         self.sync_manager.shutdown()
         self.stt.stop()
         self.hotkey.stop()
+        self.non_coding_hotkey.stop()
         if self.show_hotkey is not None:
             self.show_hotkey.stop()
         self.tray.stop()
@@ -1795,11 +1951,15 @@ class MainWindow(tk.Tk):
 
     def _finish_recording_on_exit(self) -> None:
         created_at = self.recorder.started_at_ms
+        category = self._recording_category or self._active_category
+        self._recording_category = None
         data, samplerate, duration_ms = self.recorder.stop()
         if data is None or len(data) == 0 or duration_ms < MIN_DURATION_MS:
             return
         try:
-            recording = _write_recording(data, samplerate, duration_ms, created_at)
+            recording = _write_recording(
+                data, samplerate, duration_ms, created_at, category
+            )
         except Exception:
             logger.exception("退出时保存录音失败")
             return
@@ -1807,7 +1967,13 @@ class MainWindow(tk.Tk):
         logger.info("退出前已保存录音：%s", recording.file_name)
 
 
-def _write_recording(data, samplerate: int, duration_ms: int, created_at: int) -> Recording:
+def _write_recording(
+    data,
+    samplerate: int,
+    duration_ms: int,
+    created_at: int,
+    category: RecordingCategory = RecordingCategory.CODING,
+) -> Recording:
     ensure_dirs()
     recording_id = uuid.uuid4().hex
     base_name = f"rec-{formats.file_timestamp(created_at)}-{recording_id[:6]}"
@@ -1820,6 +1986,7 @@ def _write_recording(data, samplerate: int, duration_ms: int, created_at: int) -
         created_at=created_at,
         duration_ms=duration_ms,
         size_bytes=final_path.stat().st_size,
+        category=category,
     )
 
 

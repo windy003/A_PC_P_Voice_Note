@@ -37,7 +37,8 @@ class UploadWorker(
         }
 
         repository.update(id) { it.copy(status = UploadStatus.UPLOADING, error = null) }
-        val objectKey = config.objectKeyFor(recording.fileName)
+        val prefix = config.prefixFor(recording.category)
+        val objectKey = prefix + recording.fileName
 
         try {
             OssClient.upload(config, file, objectKey)
@@ -52,7 +53,7 @@ class UploadWorker(
                     objectKey = objectKey,
                     remoteUrl = config.publicUrlFor(objectKey),
                     remoteBucket = config.bucket,
-                    remotePrefix = config.normalizedPrefix,
+                    remotePrefix = prefix,
                     remoteEndpoint = config.endpointHost,
                     error = null
                 )

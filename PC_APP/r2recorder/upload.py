@@ -11,7 +11,7 @@ from typing import Callable
 
 from . import oss
 from .config import OSSConfig
-from .model import RecordingRepository, UploadStatus
+from .model import RecordingCategory, RecordingRepository, UploadStatus
 
 logger = logging.getLogger(__name__)
 
@@ -79,10 +79,13 @@ class UploadManager:
 
     @staticmethod
     def _belongs_to_other_storage(recording, config: OSSConfig) -> bool:
+        non_coding = recording.category is RecordingCategory.NON_CODING
         return (
             recording.remote_endpoint != config.endpoint_host
             or recording.remote_bucket != config.bucket
-            or recording.remote_prefix != config.normalized_prefix
+            or not config.is_known_prefix(
+                recording.remote_prefix, non_coding=non_coding
+            )
         )
 
     def recover_interrupted(self) -> int:
@@ -158,7 +161,9 @@ class UploadManager:
             self._fail(recording_id, "本地录音文件不存在")
             return
 
-        object_key = config.object_key_for(recording.file_name)
+        non_coding = recording.category is RecordingCategory.NON_CODING
+        prefix = config.prefix_for(non_coding=non_coding)
+        object_key = prefix + recording.file_name
         self._set(recording_id, UploadStatus.UPLOADING, error=None)
 
         last_error = "上传失败"
@@ -208,7 +213,7 @@ class UploadManager:
                         object_key=object_key,
                         remote_url=config.public_url_for(object_key),
                         remote_bucket=config.bucket,
-                        remote_prefix=config.normalized_prefix,
+                        remote_prefix=prefix,
                         remote_endpoint=config.endpoint_host,
                         error=None,
                     ),

@@ -1,5 +1,6 @@
 package com.example.voicenote.watch
 
+import com.example.voicenote.watch.data.RecordingCategory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,6 +24,7 @@ object WatchState {
         val starting: Boolean = false,
         val startedAtElapsed: Long = 0L,
         val activeFileName: String = "",
+        val category: RecordingCategory = RecordingCategory.CODING,
         val upload: UploadPhase = UploadPhase.IDLE,
         val message: String = ""
     )
@@ -30,21 +32,27 @@ object WatchState {
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
-    fun starting() = _state.update {
+    fun starting(category: RecordingCategory = RecordingCategory.CODING) = _state.update {
         it.copy(
             starting = true,
             recording = false,
+            category = category,
             upload = UploadPhase.IDLE,
             message = ""
         )
     }
 
-    fun started(startedAtElapsed: Long, fileName: String) = _state.update {
+    fun started(
+        startedAtElapsed: Long,
+        fileName: String,
+        category: RecordingCategory
+    ) = _state.update {
         it.copy(
             recording = true,
             starting = false,
             startedAtElapsed = startedAtElapsed,
             activeFileName = fileName,
+            category = category,
             upload = UploadPhase.IDLE,
             message = ""
         )

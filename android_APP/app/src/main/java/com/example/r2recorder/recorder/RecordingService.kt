@@ -19,7 +19,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.r2recorder.MainActivity
 import com.example.r2recorder.R
+import com.example.r2recorder.data.CategorySelection
 import com.example.r2recorder.data.Recording
+import com.example.r2recorder.data.RecordingCategory
 import com.example.r2recorder.data.RecordingRepository
 import com.example.r2recorder.data.SettingsStore
 import com.example.r2recorder.data.UploadStatus
@@ -36,6 +38,7 @@ class RecordingService : Service() {
     private var recording = false
     private var startedAtElapsed = 0L
     private var startedAtWallClock = 0L
+    private var currentCategory = RecordingCategory.CODING
 
     override fun onCreate() {
         super.onCreate()
@@ -46,15 +49,21 @@ class RecordingService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> startRecording()
+            ACTION_START -> startRecording(
+                RecordingCategory.fromStorage(
+                    intent?.getStringExtra(EXTRA_CATEGORY)
+                )
+            )
             ACTION_STOP -> finishRecording()
             else -> if (!recording) stopSelf()
         }
         return START_NOT_STICKY
     }
 
-    private fun startRecording() {
+    private fun startRecording(category: RecordingCategory) {
         if (recording) return
+        currentCategory = category
+        CategorySelection.active = category
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -67,7 +76,7 @@ class RecordingService : Service() {
 
         startedAtWallClock = System.currentTimeMillis()
         try {
-            startForegroundInternal(startedAtWallClock)
+            startForegroundInternal(startedAtWallClock, category)
         } catch (e: Exception) {
             Toasts.show(
                 this,
@@ -91,13 +100,14 @@ class RecordingService : Service() {
             currentFile = file
             startedAtElapsed = SystemClock.elapsedRealtime()
             recording = true
-            RecorderState.start(startedAtElapsed, file.name)
+            RecorderState.start(startedAtElapsed, file.name, category)
         } catch (e: Exception) {
             recorder?.release()
             recorder = null
             currentFile?.delete()
             currentFile = null
             recording = false
+            currentCategory = RecordingCategory.CODING
             RecorderState.idle()
             stopForeground(STOP_FOREGROUND_REMOVE)
             Toasts.show(
@@ -123,10 +133,12 @@ class RecordingService : Service() {
         val file = currentFile
         val startElapsed = startedAtElapsed
         val startWallClock = startedAtWallClock
+        val category = currentCategory
         recorder = null
         currentFile = null
         startedAtElapsed = 0L
         startedAtWallClock = 0L
+        currentCategory = RecordingCategory.CODING
 
         var stoppedCleanly = false
         try {
@@ -146,7 +158,8 @@ class RecordingService : Service() {
                 createdAt = startWallClock,
                 durationMs = durationMs,
                 sizeBytes = file.length(),
-                status = UploadStatus.LOCAL
+                status = UploadStatus.LOCAL,
+                category = category
             )
             val repository = RecordingRepository.get(this)
             repository.add(item)
@@ -208,7 +221,10 @@ class RecordingService : Service() {
         return file
     }
 
-    private fun startForegroundInternal(startWallClock: Long) {
+    private fun startForegroundInternal(
+        startWallClock: Long,
+        category: RecordingCategory
+    ) {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         } else {
@@ -217,12 +233,15 @@ class RecordingService : Service() {
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            buildNotification(startWallClock),
+            buildNotification(startWallClock, category),
             type
         )
     }
 
-    private fun buildNotification(startWallClock: Long): Notification {
+    private fun buildNotification(
+        startWallClock: Long,
+        category: RecordingCategory
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             1,
@@ -239,7 +258,12 @@ class RecordingService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_mic)
             .setColor(ContextCompat.getColor(this, R.color.record_red))
-            .setContentTitle(getString(R.string.recording_notification_title))
+            .setContentTitle(
+                getString(
+                    R.string.recording_notification_title_category,
+                    getString(category.labelRes)
+                )
+            )
             .setContentText(getString(R.string.recording_notification_text))
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -261,6 +285,7 @@ class RecordingService : Service() {
     companion object {
         const val ACTION_START = "com.example.r2recorder.action.START_RECORDING"
         const val ACTION_STOP = "com.example.r2recorder.action.STOP_RECORDING"
+        const val EXTRA_CATEGORY = "extra_category"
         const val CHANNEL_ID = "recording"
         private const val NOTIFICATION_ID = 1001
 

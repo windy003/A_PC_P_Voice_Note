@@ -4,11 +4,15 @@
 
     <string name="status_ready">准备录音</string>
     <string name="status_recording">正在录音…</string>
+    <string name="status_recording_category">正在录音（%1$s）…</string>
+    <string name="category_coding">代码录音</string>
+    <string name="category_non_coding">生活录音</string>
+    <string name="tab_title_count">%1$s · %2$d</string>
     <string name="timer_idle">00:00</string>
     <string name="record_start">开始录音</string>
     <string name="record_stop">停止并保存</string>
     <string name="record_starting">正在启动…</string>
-    <string name="record_hint">录音将以 M4A（AAC）格式保存在本机，成功后自动上传到阿里云 OSS。</string>
+    <string name="record_hint">录音将以 M4A（AAC）格式保存在本机，成功后自动上传到阿里云 OSS。生活录音会上传到 non-coding 文件夹。</string>
     <string name="record_permission_denied">需要麦克风权限才能录音</string>
     <string name="record_start_failed">无法开始录音：%1$s</string>
     <string name="record_too_short">录音时间太短，已丢弃</string>
@@ -22,6 +26,7 @@
     <string name="recording_channel_name">录音</string>
     <string name="recording_channel_description">录音进行中的通知</string>
     <string name="recording_notification_title">正在录音</string>
+    <string name="recording_notification_title_category">正在录音（%1$s）</string>
     <string name="recording_notification_text">点击停止并保存</string>
     <string name="recording_notification_stop">停止</string>
 
@@ -34,6 +39,7 @@
     <string name="recording_count">%1$d 条</string>
     <string name="recording_meta">%1$s · %2$s · %3$s · %4$s</string>
     <string name="empty_recordings">还没有录音\n点击上方按钮开始</string>
+    <string name="empty_recordings_category">还没有%1$s\n点击上方按钮开始</string>
 
     <string name="status_local">待上传</string>
     <string name="status_uploading">上传中</string>
@@ -73,7 +79,7 @@
     <string name="label_public_url">公开访问域名（可选）</string>
     <string name="hint_public_url">例如 https://my-bucket.oss-cn-hangzhou.aliyuncs.com，用于“打开”链接</string>
     <string name="label_prefix">对象前缀（可选）</string>
-    <string name="hint_prefix">默认 recordings/</string>
+    <string name="hint_prefix">默认 recordings/；生活录音单独放在根目录的 non-coding/ 中</string>
     <string name="settings_security_note">安全提示：AccessKey ID 和 AccessKey Secret 会使用 Android Keystore 加密保存在本机，但应用本身仍能读取。请使用最小权限、仅限该 Bucket 的 AccessKey；手机丢失或泄露时请及时禁用或轮换。</string>
     <string name="settings_test">测试连接</string>
     <string name="settings_save">保存</string>

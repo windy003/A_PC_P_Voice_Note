@@ -16,7 +16,12 @@ from typing import Callable
 
 from . import audio, oss
 from .config import OSSConfig
-from .model import Recording, RecordingRepository, UploadStatus
+from .model import (
+    Recording,
+    RecordingCategory,
+    RecordingRepository,
+    UploadStatus,
+)
 from .paths import RECORDINGS_DIR
 
 logger = logging.getLogger(__name__)
@@ -96,12 +101,13 @@ class SyncManager:
         self,
         object_key: str,
         label: str,
+        category: RecordingCategory = RecordingCategory.CODING,
     ) -> None:
         if self._closed:
             return
         threading.Thread(
             target=self._delete_worker,
-            args=(object_key, label),
+            args=(object_key, label, category),
             name="oss-delete",
             daemon=True,
         ).start()
@@ -136,11 +142,14 @@ class SyncManager:
         self,
         object_key: str,
         label: str,
+        category: RecordingCategory,
     ) -> None:
         config = self._config_provider()
         if config is None:
             self._post_message(
-                self._delete_result_text("未执行（未配置阿里云 OSS）", None),
+                self._delete_result_text(
+                    "未执行（未配置阿里云 OSS）", None, category
+                ),
                 True,
                 include_total=False,
             )
@@ -152,31 +161,53 @@ class SyncManager:
             except Exception:
                 logger.warning("云端删除失败：%s", object_key, exc_info=True)
                 deleted = False
-            cloud_count = self._count_remote_audio(config)
+            cloud_count = self._count_remote_audio(config, category)
         if deleted:
             logger.info("云端删除成功：%s", label)
             self._post_message(
-                self._delete_result_text("成功", cloud_count),
+                self._delete_result_text("成功", cloud_count, category),
                 False,
                 include_total=False,
             )
         else:
             self._post_message(
-                self._delete_result_text("失败", cloud_count),
+                self._delete_result_text("失败", cloud_count, category),
                 True,
                 include_total=False,
             )
 
-    def _count_remote_audio(self, config: OSSConfig) -> int | None:
+    def _count_remote_audio(
+        self,
+        config: OSSConfig,
+        category: RecordingCategory,
+    ) -> int | None:
         try:
-            objects = oss.list_objects(config, config.normalized_prefix)
+            merged: dict[str, oss.RemoteObject] = {}
+            for prefix in (config.normalized_prefix, config.non_coding_prefix):
+                for obj in oss.list_objects(config, prefix):
+                    merged.setdefault(obj.key, obj)
+            objects = list(merged.values())
         except Exception:
             logger.debug("统计云端录音数量失败", exc_info=True)
             return None
-        return sum(1 for obj in objects if _is_audio_key(obj.key))
+        return sum(
+            1
+            for obj in objects
+            if _is_audio_key(obj.key)
+            and _category_for_key(config, obj.key) is category
+        )
 
-    def _delete_result_text(self, result: str, cloud_count: int | None) -> str:
-        local_count = len(self._repository.snapshot())
+    def _delete_result_text(
+        self,
+        result: str,
+        cloud_count: int | None,
+        category: RecordingCategory,
+    ) -> str:
+        local_count = sum(
+            1
+            for item in self._repository.snapshot()
+            if item.category is category
+        )
         if cloud_count is None:
             return f"云端删除{result} · 本地 {local_count} 条，云端数量未知"
         return f"云端删除{result} · 本地 {local_count} 条，云端 {cloud_count} 条"
@@ -205,16 +236,24 @@ class SyncManager:
             all_local_keys: set[str] = set()
             uploaded: dict[str, Recording] = {}
             for recording in local_items:
-                key = recording.object_key or config.object_key_for(
-                    recording.file_name
+                key = recording.object_key or (
+                    _prefix_for(config, recording) + recording.file_name
                 )
                 all_local_keys.add(key)
                 if recording.status == UploadStatus.UPLOADED:
                     uploaded[key] = recording
 
-            # 2. 拉云端列表；列表失败时不做任何本地删除。
+            # 2. 拉云端列表；代码录音与生活录音分别位于两个前缀。
+            # 同时列出两者，列表失败时不做任何本地删除。
             try:
-                objects = oss.list_objects(config, config.normalized_prefix)
+                merged: dict[str, oss.RemoteObject] = {}
+                for prefix in (
+                    config.normalized_prefix,
+                    config.non_coding_prefix,
+                ):
+                    for obj in oss.list_objects(config, prefix):
+                        merged.setdefault(obj.key, obj)
+                objects = list(merged.values())
             except Exception as exc:
                 result.error = str(exc) or exc.__class__.__name__
                 return result
@@ -235,7 +274,7 @@ class SyncManager:
                         lambda item: replace(
                             item,
                             remote_bucket=config.bucket,
-                            remote_prefix=config.normalized_prefix,
+                            remote_prefix=_prefix_for(config, recording),
                             remote_endpoint=config.endpoint_host,
                         ),
                     )
@@ -262,7 +301,12 @@ class SyncManager:
                 if (
                     recording.remote_endpoint != config.endpoint_host
                     or recording.remote_bucket != config.bucket
-                    or recording.remote_prefix != config.normalized_prefix
+                    or not config.is_known_prefix(
+                        recording.remote_prefix,
+                        non_coding=(
+                            recording.category is RecordingCategory.NON_CODING
+                        ),
+                    )
                 ):
                     # 这条录音属于另一套 OSS 配置，不能因为当前前缀看不到就删本地。
                     continue
@@ -297,6 +341,8 @@ class SyncManager:
         file_name = self._unique_file_name(desired, key)
         target = RECORDINGS_DIR / file_name
         oss.download(config, key, target)
+        category = _category_for_key(config, key)
+        non_coding = category is RecordingCategory.NON_CODING
 
         created_at = (
             _created_at_from_key(key)
@@ -309,11 +355,12 @@ class SyncManager:
             created_at=created_at,
             duration_ms=audio.probe_duration_ms(target),
             size_bytes=target.stat().st_size,
+            category=category,
             status=UploadStatus.UPLOADED,
             object_key=key,
             remote_url=config.public_url_for(key),
             remote_bucket=config.bucket,
-            remote_prefix=config.normalized_prefix,
+            remote_prefix=_remote_prefix_for_key(config, key),
             remote_endpoint=config.endpoint_host,
         )
         if self._repository.get(record.id) is not None:
@@ -333,6 +380,29 @@ class SyncManager:
             candidate = f"{stem}-{token}-{index}{suffix}"
             index += 1
         return candidate
+
+
+def _prefix_for(config: OSSConfig, recording: Recording) -> str:
+    return config.prefix_for(
+        non_coding=recording.category is RecordingCategory.NON_CODING
+    )
+
+
+def _category_for_key(config: OSSConfig, key: str) -> RecordingCategory:
+    if key.startswith(config.non_coding_prefix) or key.startswith(
+        config.legacy_non_coding_prefix
+    ):
+        return RecordingCategory.NON_CODING
+    return RecordingCategory.CODING
+
+
+def _remote_prefix_for_key(config: OSSConfig, key: str) -> str:
+    """对象实际所在的前缀，兼容旧版的 recordings/non-coding/。"""
+    if key.startswith(config.legacy_non_coding_prefix):
+        return config.legacy_non_coding_prefix
+    if key.startswith(config.non_coding_prefix):
+        return config.non_coding_prefix
+    return config.normalized_prefix
 
 
 def _is_audio_key(key: str) -> bool:

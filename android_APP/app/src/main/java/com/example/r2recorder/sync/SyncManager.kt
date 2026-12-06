@@ -5,6 +5,7 @@ import android.media.MediaMetadataRetriever
 import android.util.Log
 import com.example.r2recorder.data.OssConfig
 import com.example.r2recorder.data.Recording
+import com.example.r2recorder.data.RecordingCategory
 import com.example.r2recorder.data.RecordingRepository
 import com.example.r2recorder.data.SettingsStore
 import com.example.r2recorder.data.UploadStatus
@@ -39,6 +40,17 @@ object SyncManager {
         val config = SettingsStore(context).configOrNull()
             ?: return SyncResult(configured = false, connected = false)
 
+        // 修正历史记录：对象位于 non-coding/ 下却记成代码录音的，改为生活录音。
+        for (recording in repository.snapshot()) {
+            if (recording.category != RecordingCategory.CODING) continue
+            val key = recording.objectKey ?: recording.remotePrefix ?: continue
+            if (key.startsWith("non-coding/") || key.contains("/non-coding/")) {
+                repository.update(recording.id) {
+                    it.copy(category = RecordingCategory.NON_CODING)
+                }
+            }
+        }
+
         val failedPending = mutableSetOf<String>()
         for (key in PendingDeletes.snapshot(context)) {
             try {
@@ -54,7 +66,8 @@ object SyncManager {
         val localUploaded = mutableMapOf<String, Recording>()
         val localKeys = mutableSetOf<String>()
         for (recording in repository.snapshot()) {
-            val key = recording.objectKey ?: config.objectKeyFor(recording.fileName)
+            val key = recording.objectKey
+                ?: config.objectKeyFor(recording.fileName, recording.category)
             localKeys.add(key)
             if (recording.status == UploadStatus.UPLOADED) {
                 localUploaded[key] = recording
@@ -62,7 +75,12 @@ object SyncManager {
         }
 
         val objects = try {
-            OssClient.listObjects(config, config.normalizedPrefix)
+            // 同步始终覆盖全部分类，与之前的逻辑一致：
+            // 同时列出代码录音前缀和生活录音（non-coding）前缀，再合并去重。
+            listOf(config.normalizedPrefix, config.nonCodingPrefix)
+                .distinct()
+                .flatMap { OssClient.listObjects(config, it) }
+                .distinctBy { it.key }
         } catch (e: Exception) {
             Log.w(TAG, "拉取云端列表失败", e)
             return SyncResult(
@@ -76,7 +94,10 @@ object SyncManager {
         // 云端已经不存在的待删除对象说明删除目标已达成，直接清理，避免永久重试。
         val remoteKeys = objects.mapTo(mutableSetOf()) { it.key }
         for (key in failedPending.toList()) {
-            if (key.startsWith(config.normalizedPrefix) && key !in remoteKeys) {
+            if ((key.startsWith(config.normalizedPrefix) ||
+                    key.startsWith(config.nonCodingPrefix)) &&
+                key !in remoteKeys
+            ) {
                 PendingDeletes.remove(context, key)
                 failedPending.remove(key)
                 Log.i(TAG, "待删除对象已不在云端，清理记录：$key")
@@ -96,7 +117,7 @@ object SyncManager {
                 repository.update(recording.id) {
                     it.copy(
                         remoteBucket = config.bucket,
-                        remotePrefix = config.normalizedPrefix,
+                        remotePrefix = config.prefixFor(recording.category),
                         remoteEndpoint = config.endpointHost
                     )
                 }
@@ -123,7 +144,7 @@ object SyncManager {
             if (key in remote || key in pendingNow) continue
             if (recording.remoteEndpoint != config.endpointHost ||
                 recording.remoteBucket != config.bucket ||
-                recording.remotePrefix != config.normalizedPrefix
+                !config.isKnownPrefix(recording.remotePrefix, recording.category)
             ) {
                 // 属于另一套存储配置，不能因为当前前缀看不到就删本地。
                 continue
@@ -203,6 +224,7 @@ object SyncManager {
         val desired = safeFileName(remoteObject.key.substringAfterLast('/'))
         val file = uniqueFile(context, repository, desired, remoteObject.key)
         OssClient.download(config, remoteObject.key, file)
+        val category = categoryForKey(config, remoteObject.key)
 
         val record = Recording(
             id = "sync-" + sha256Hex(remoteObject.key).take(16),
@@ -213,11 +235,12 @@ object SyncManager {
             durationMs = probeDurationMs(file),
             sizeBytes = file.length(),
             status = UploadStatus.UPLOADED,
+            category = category,
             objectKey = remoteObject.key,
             remoteUrl = config.publicUrlFor(remoteObject.key),
             error = null,
             remoteBucket = config.bucket,
-            remotePrefix = config.normalizedPrefix,
+            remotePrefix = remotePrefixForKey(config, remoteObject.key),
             remoteEndpoint = config.endpointHost
         )
         repository.add(record)
@@ -277,6 +300,22 @@ object SyncManager {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun categoryForKey(config: OssConfig, key: String): RecordingCategory =
+        if (key.startsWith(config.nonCodingPrefix) ||
+            key.startsWith(config.legacyNonCodingPrefix)
+        ) {
+            RecordingCategory.NON_CODING
+        } else {
+            RecordingCategory.CODING
+        }
+
+    /** 对象实际所在的前缀，兼容旧版的 recordings/non-coding/。 */
+    private fun remotePrefixForKey(config: OssConfig, key: String): String = when {
+        key.startsWith(config.legacyNonCodingPrefix) -> config.legacyNonCodingPrefix
+        key.startsWith(config.nonCodingPrefix) -> config.nonCodingPrefix
+        else -> config.normalizedPrefix
     }
 
     private fun suffixOf(key: String): String {

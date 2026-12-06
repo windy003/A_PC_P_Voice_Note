@@ -131,11 +131,16 @@ class SettingsDialog(tk.Toplevel):
         self.hotkey_input.pack(fill="x", pady=(0, 10))
         tk.Label(
             body,
-            text="录音的全局快捷键 F9 固定不变。",
+            text=(
+                "录音的全局快捷键固定不变：F9 录制代码录音，"
+                "F10 录制生活录音（上传到 non-coding 文件夹）。"
+            ),
             font=(UI_FONT, 8),
             fg=theme.on_surface_variant,
             bg=theme.surface,
             anchor="w",
+            justify="left",
+            wraplength=560,
         ).pack(fill="x", pady=(0, 14))
         self._divider(body)
 
@@ -195,7 +200,10 @@ class SettingsDialog(tk.Toplevel):
             body,
             "prefix",
             "对象前缀（可选）",
-            f"默认 {DEFAULT_PREFIX}；上传后的对象键为“前缀 + 文件名”",
+            (
+                f"默认 {DEFAULT_PREFIX}；上传后的对象键为“前缀 + 文件名”。"
+                "生活录音单独存放在 Bucket 根目录的 non-coding/ 文件夹中"
+            ),
         )
 
         note = tk.Frame(body, bg=theme.secondary_container)

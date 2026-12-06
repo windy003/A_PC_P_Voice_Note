@@ -17,6 +17,7 @@ data class Recording(
     val durationMs: Long,
     val sizeBytes: Long,
     val status: UploadStatus,
+    val category: RecordingCategory = RecordingCategory.CODING,
     val objectKey: String? = null,
     val remoteUrl: String? = null,
     val error: String? = null,
@@ -33,6 +34,7 @@ data class Recording(
         put("durationMs", durationMs)
         put("sizeBytes", sizeBytes)
         put("status", status.name)
+        put("category", category.storageValue)
         put("objectKey", objectKey ?: JSONObject.NULL)
         put("remoteUrl", remoteUrl ?: JSONObject.NULL)
         put("error", error ?: JSONObject.NULL)
@@ -55,15 +57,29 @@ data class Recording(
                     sizeBytes = json.optLong("sizeBytes"),
                     status = runCatching { UploadStatus.valueOf(json.optString("status")) }
                         .getOrDefault(UploadStatus.LOCAL),
+                    category = RecordingCategory.fromStorage(json.optStringOrNull("category")),
                     objectKey = json.optStringOrNull("objectKey"),
                     remoteUrl = json.optStringOrNull("remoteUrl"),
                     error = json.optStringOrNull("error"),
                     remoteBucket = json.optStringOrNull("remoteBucket"),
                     remotePrefix = json.optStringOrNull("remotePrefix"),
                     remoteEndpoint = json.optStringOrNull("remoteEndpoint")
-                )
+                ).withCategoryFromKey()
             } catch (_: Exception) {
                 null
+            }
+        }
+
+        /** 修正历史数据：对象位于 non-coding/ 下却记成代码录音的记录。 */
+        private fun Recording.withCategoryFromKey(): Recording {
+            if (category != RecordingCategory.CODING) return this
+            val key = objectKey ?: remotePrefix ?: return this
+            val looksNonCoding =
+                key.startsWith("non-coding/") || key.contains("/non-coding/")
+            return if (looksNonCoding) {
+                copy(category = RecordingCategory.NON_CODING)
+            } else {
+                this
             }
         }
 

@@ -58,7 +58,31 @@ data class OssConfig(
             return prefix
         }
 
-    fun objectKeyFor(fileName: String): String = normalizedPrefix + fileName
+    /** 生活（非代码）录音的对象前缀：Bucket 根目录的 non-coding/。 */
+    val nonCodingPrefix: String
+        get() = NON_CODING_PREFIX
+
+    /** 旧版本曾把生活录音放在代码前缀下的 non-coding/ 子文件夹。 */
+    val legacyNonCodingPrefix: String
+        get() = normalizedPrefix + NON_CODING_PREFIX
+
+    fun prefixFor(category: RecordingCategory): String =
+        if (category == RecordingCategory.NON_CODING) nonCodingPrefix else normalizedPrefix
+
+    /** 根据对象键判断录音分类，兼容旧版的 recordings/non-coding/。 */
+    fun categoryFor(objectKey: String): RecordingCategory =
+        if (objectKey.startsWith(nonCodingPrefix) ||
+            objectKey.startsWith(legacyNonCodingPrefix)
+        ) {
+            RecordingCategory.NON_CODING
+        } else {
+            RecordingCategory.CODING
+        }
+
+    fun objectKeyFor(
+        fileName: String,
+        category: RecordingCategory = RecordingCategory.CODING
+    ): String = prefixFor(category) + fileName
 
     val isComplete: Boolean
         get() = endpoint.isNotBlank() &&
@@ -79,5 +103,7 @@ data class OssConfig(
 
     companion object {
         const val DEFAULT_PREFIX = "recordings/"
+        /** 生活（非代码）录音放在 Bucket 根目录的 non-coding 文件夹。 */
+        const val NON_CODING_PREFIX = "non-coding/"
     }
 }

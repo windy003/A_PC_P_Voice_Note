@@ -14,6 +14,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.GestureDetector
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -22,7 +25,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.example.r2recorder.data.CategorySelection
 import com.example.r2recorder.data.Recording
+import com.example.r2recorder.data.RecordingCategory
 import com.example.r2recorder.data.RecordingRepository
 import com.example.r2recorder.data.SettingsStore
 import com.example.r2recorder.data.UploadStatus
@@ -36,6 +41,7 @@ import com.example.r2recorder.upload.UploadManager
 import com.example.r2recorder.util.Formats
 import com.example.r2recorder.util.Toasts
 import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.tabs.TabLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -43,6 +49,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
 
@@ -58,6 +65,12 @@ class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
     private var syncNotified = false
     private var startingRecording = false
     private var sortDescending = false
+    private val categories = listOf(
+        RecordingCategory.CODING,
+        RecordingCategory.NON_CODING
+    )
+    private var activeCategory = RecordingCategory.CODING
+    private val swipeDetector by lazy { buildSwipeDetector() }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -84,6 +97,9 @@ class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
         binding.recycler.layoutManager = LinearLayoutManager(this)
         binding.recycler.adapter = adapter
 
+        activeCategory = CategorySelection.active
+        setupTabs()
+
         binding.btnRecord.setOnClickListener { onRecordButtonClick() }
         binding.btnConfigure.setOnClickListener { openSettings() }
         binding.btnSort.setOnClickListener { toggleSort() }
@@ -107,6 +123,80 @@ class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
                 RecorderState.state.collectLatest { renderRecordingState(it) }
             }
         }
+    }
+
+    private fun setupTabs() {
+        binding.tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: TabLayout.Tab) {
+                activeCategory = categories.getOrElse(tab.position) {
+                    RecordingCategory.CODING
+                }
+                CategorySelection.active = activeCategory
+                renderItems(repository.snapshot())
+                scrollListToTop()
+            }
+
+            override fun onTabUnselected(tab: TabLayout.Tab) = Unit
+
+            override fun onTabReselected(tab: TabLayout.Tab) = Unit
+        })
+        val selected = categories.indexOf(activeCategory).coerceAtLeast(0)
+        binding.tabs.getTabAt(selected)?.select()
+    }
+
+    /**
+     * 在页面任意位置左右滑动切换标签页。
+     * 这里只“观察”触摸事件，不消费它，纵向滚动和按钮点击保持原样。
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        swipeDetector.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun buildSwipeDetector(): GestureDetector {
+        val minDistance = 64f * resources.displayMetrics.density
+        return GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float
+            ): Boolean {
+                val start = e1 ?: return false
+                val dx = e2.x - start.x
+                val dy = e2.y - start.y
+                if (abs(dx) < minDistance) return false
+                if (abs(dx) <= abs(dy) * 1.5f) return false
+                // 向左滑 -> 下一个标签页；向右滑 -> 上一个标签页。
+                switchCategory(if (dx < 0) 1 else -1)
+                return true
+            }
+        })
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event?.isCtrlPressed == true) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_PAGE_DOWN -> {
+                    switchCategory(1)
+                    return true
+                }
+
+                KeyEvent.KEYCODE_PAGE_UP -> {
+                    switchCategory(-1)
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun switchCategory(step: Int) {
+        val index = categories.indexOf(activeCategory)
+        val next = categories[Math.floorMod(index + step, categories.size)]
+        binding.tabs.getTabAt(categories.indexOf(next))?.select()
     }
 
     override fun onResume() {
@@ -176,6 +266,10 @@ class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
         try {
             val intent = Intent(this, RecordingService::class.java)
                 .setAction(RecordingService.ACTION_START)
+                .putExtra(
+                    RecordingService.EXTRA_CATEGORY,
+                    activeCategory.storageValue
+                )
             ContextCompat.startForegroundService(this, intent)
 
             binding.root.postDelayed({
@@ -205,10 +299,15 @@ class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
     }
 
     private fun renderItems(items: List<Recording>, scrollToTop: Boolean = false) {
-        val ordered = sortRecordings(items)
+        updateTabCounts(items)
+        val ordered = sortRecordings(items.filter { it.category == activeCategory })
         binding.tvCount.isVisible = ordered.isNotEmpty()
         binding.tvCount.text = getString(R.string.recording_count, ordered.size)
         binding.tvEmpty.isVisible = ordered.isEmpty()
+        binding.tvEmpty.text = getString(
+            R.string.empty_recordings_category,
+            getString(activeCategory.labelRes)
+        )
         binding.btnSort.setText(
             if (sortDescending) R.string.sort_descending else R.string.sort_ascending
         )
@@ -217,6 +316,17 @@ class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
             if (scrollToTop) {
                 scrollListToTop()
             }
+        }
+    }
+
+    private fun updateTabCounts(items: List<Recording>) {
+        categories.forEachIndexed { index, category ->
+            val count = items.count { it.category == category }
+            binding.tabs.getTabAt(index)?.text = getString(
+                R.string.tab_title_count,
+                getString(category.labelRes),
+                count
+            )
         }
     }
 
@@ -253,7 +363,10 @@ class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
 
         binding.btnRecord.isEnabled = true
         if (state.isRecording) {
-            binding.tvStatus.setText(R.string.status_recording)
+            binding.tvStatus.text = getString(
+                R.string.status_recording_category,
+                getString(state.category.labelRes)
+            )
             binding.btnRecord.setText(R.string.record_stop)
             binding.btnRecord.backgroundTintList = ColorStateList.valueOf(
                 ContextCompat.getColor(this, R.color.record_red)
@@ -376,7 +489,8 @@ class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
         UploadManager.cancel(this, recording.id)
 
         val config = settingsStore.configOrNull()
-        val remoteKey = recording.objectKey ?: config?.objectKeyFor(recording.fileName)
+        val remoteKey = recording.objectKey
+            ?: config?.objectKeyFor(recording.fileName, recording.category)
         val wasRemote = !recording.objectKey.isNullOrBlank() ||
             recording.status == UploadStatus.UPLOADED ||
             recording.status == UploadStatus.UPLOADING

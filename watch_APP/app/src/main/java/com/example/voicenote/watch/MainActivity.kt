@@ -8,24 +8,33 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.GestureDetector
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.example.voicenote.watch.data.RecordingCategory
 import com.example.voicenote.watch.databinding.ActivityMainBinding
 import com.example.voicenote.watch.util.Formats
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
- * 手表端唯一的界面：一个大按钮，点按开始录音，再点按停止并上传。
+ * 手表端唯一界面：左右两个录音按钮（代码录音 / 生活录音）。
+ * 默认选中代码录音；上滑选中生活录音，下滑切回代码录音。
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private val handler = Handler(Looper.getMainLooper())
     private var keepScreenOn = false
+    private var selectedCategory = RecordingCategory.CODING
+    private var browsePanelVisible = false
+    private val swipeDetector by lazy { buildSwipeDetector() }
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -36,9 +45,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        selectedCategory = RecordingCategory.fromStorage(
+            savedInstanceState?.getString(KEY_CATEGORY)
+        )
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
-        binding.recordButton.setOnClickListener { toggleRecording() }
+
+        binding.btnCoding.setOnClickListener {
+            onCategoryClick(RecordingCategory.CODING)
+        }
+        binding.btnLife.setOnClickListener {
+            onCategoryClick(RecordingCategory.NON_CODING)
+        }
+        binding.btnBrowseLife.setOnClickListener {
+            openBrowse(RecordingCategory.NON_CODING)
+        }
+        binding.btnBrowseCoding.setOnClickListener {
+            openBrowse(RecordingCategory.CODING)
+        }
+        binding.browsePanel.setOnClickListener { hideBrowsePanel() }
+        browsePanelVisible =
+            savedInstanceState?.getBoolean(KEY_BROWSE_PANEL) ?: false
+        binding.browsePanel.isVisible = browsePanelVisible
 
         if (!WatchConfig.isReady) {
             WatchState.setMessage(getString(R.string.hint_no_config))
@@ -51,6 +79,13 @@ class MainActivity : ComponentActivity() {
                 WatchState.state.collect { render(it) }
             }
         }
+        render(WatchState.state.value)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(KEY_CATEGORY, selectedCategory.storageValue)
+        outState.putBoolean(KEY_BROWSE_PANEL, browsePanelVisible)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onStart() {
@@ -80,13 +115,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun onCategoryClick(category: RecordingCategory) {
+        val state = WatchState.state.value
+        if (state.recording || state.starting) {
+            stopRecording()
+            return
+        }
+        selectedCategory = category
+        render(state)
+        toggleRecording()
+    }
+
     private fun toggleRecording() {
         val state = WatchState.state.value
         if (state.recording || state.starting) {
-            startService(
-                Intent(this, RecordingService::class.java)
-                    .setAction(RecordingService.ACTION_STOP)
-            )
+            stopRecording()
             return
         }
 
@@ -99,33 +142,123 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        WatchState.starting()
+        WatchState.starting(selectedCategory)
         ContextCompat.startForegroundService(
             this,
             Intent(this, RecordingService::class.java)
                 .setAction(RecordingService.ACTION_START)
+                .putExtra(
+                    RecordingService.EXTRA_CATEGORY,
+                    selectedCategory.storageValue
+                )
         )
     }
 
+    private fun stopRecording() {
+        startService(
+            Intent(this, RecordingService::class.java)
+                .setAction(RecordingService.ACTION_STOP)
+        )
+    }
+
+    /** 记录滑动事件但不消费，左右按钮点击与系统手势保持原样。 */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        swipeDetector.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun buildSwipeDetector(): GestureDetector {
+        val minDistance = 36f * resources.displayMetrics.density
+        return GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float
+            ): Boolean {
+                val start = e1 ?: return false
+                val dx = e2.x - start.x
+                val dy = e2.y - start.y
+                if (abs(dy) < minDistance) return false
+                if (abs(dy) <= abs(dx) * 1.5f) return false
+                val state = WatchState.state.value
+                if (state.recording || state.starting) return false
+                if (dy < 0) {
+                    // 上滑：显示浏览入口。
+                    if (!binding.browsePanel.isVisible) {
+                        showBrowsePanel()
+                        return true
+                    }
+                } else if (binding.browsePanel.isVisible) {
+                    // 下滑：关闭浏览入口。
+                    hideBrowsePanel()
+                    return true
+                }
+                return false
+            }
+        })
+    }
+
+    private fun showBrowsePanel() {
+        if (WatchState.state.value.recording ||
+            WatchState.state.value.starting
+        ) {
+            return
+        }
+        browsePanelVisible = true
+        binding.browsePanel.isVisible = true
+    }
+
+    private fun hideBrowsePanel() {
+        browsePanelVisible = false
+        binding.browsePanel.isVisible = false
+    }
+
+    private fun openBrowse(category: RecordingCategory) {
+        // 保留浏览面板：从浏览页右滑返回时仍停留在两个文件夹的选择页。
+        startActivity(
+            Intent(this, BrowseActivity::class.java)
+                .putExtra(
+                    BrowseActivity.EXTRA_CATEGORY,
+                    category.storageValue
+                )
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (binding.browsePanel.isVisible) {
+            hideBrowsePanel()
+            return
+        }
+        super.onBackPressed()
+    }
+
     private fun render(state: WatchState.State) {
+        val shownCategory =
+            if (state.recording || state.starting) state.category else selectedCategory
+        binding.btnCoding.isSelected = shownCategory == RecordingCategory.CODING
+        binding.btnLife.isSelected = shownCategory == RecordingCategory.NON_CODING
+
         if (state.recording) {
-            binding.statusText.setText(R.string.status_recording)
+            binding.statusText.text = getString(
+                R.string.status_recording_category,
+                getString(state.category.labelRes)
+            )
             binding.statusText.setTextColor(getColor(R.color.status_error))
-            binding.recordButton.setImageResource(R.drawable.ic_stop_white)
-            binding.recordButton.setBackgroundResource(R.drawable.bg_record_button_recording)
-            binding.recordButton.contentDescription = getString(R.string.action_stop)
             val elapsed = (SystemClock.elapsedRealtime() - state.startedAtElapsed)
                 .coerceAtLeast(0L)
             binding.detailText.text = Formats.duration(elapsed)
             binding.detailText.setTextColor(getColor(R.color.watch_text_primary))
+            binding.bottomHint.setText(R.string.hint_stop_any)
             setKeepScreenOn(true)
             return
         }
 
-        binding.recordButton.setImageResource(R.drawable.ic_mic_white)
-        binding.recordButton.setBackgroundResource(R.drawable.bg_record_button)
-        binding.recordButton.contentDescription = getString(R.string.action_start)
         setKeepScreenOn(false)
+        binding.bottomHint.setText(R.string.hint_browse)
 
         when {
             state.starting -> showStatus(
@@ -221,5 +354,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val REQUEST_PERMISSIONS = 100
+        private const val KEY_CATEGORY = "selected_category"
+        private const val KEY_BROWSE_PANEL = "browse_panel"
     }
 }

@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.example.voicenote.watch.data.RecordingCategory
 import com.example.voicenote.watch.util.Formats
 import com.example.voicenote.watch.util.Recordings
 import java.io.File
@@ -41,14 +42,18 @@ class RecordingService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> startRecording()
+            ACTION_START -> startRecording(
+                RecordingCategory.fromStorage(
+                    intent?.getStringExtra(EXTRA_CATEGORY)
+                )
+            )
             ACTION_STOP -> finishRecording()
             else -> if (!recording) stopSelf()
         }
         return START_NOT_STICKY
     }
 
-    private fun startRecording() {
+    private fun startRecording(category: RecordingCategory) {
         if (recording) return
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
@@ -61,7 +66,7 @@ class RecordingService : Service() {
 
         startedAtWallClock = System.currentTimeMillis()
         try {
-            startForegroundInternal(startedAtWallClock)
+            startForegroundInternal(startedAtWallClock, category)
         } catch (e: Exception) {
             WatchState.failed(
                 getString(
@@ -74,7 +79,11 @@ class RecordingService : Service() {
         }
 
         try {
-            val file = nextRecordingFile(Recordings.dir(this), startedAtWallClock)
+            val file = nextRecordingFile(
+                Recordings.dir(this),
+                startedAtWallClock,
+                category
+            )
             val newRecorder = createRecorder(file)
             newRecorder.start()
 
@@ -82,7 +91,7 @@ class RecordingService : Service() {
             currentFile = file
             startedAtElapsed = SystemClock.elapsedRealtime()
             recording = true
-            WatchState.started(startedAtElapsed, file.name)
+            WatchState.started(startedAtElapsed, file.name, category)
         } catch (e: Exception) {
             recorder?.release()
             recorder = null
@@ -166,8 +175,17 @@ class RecordingService : Service() {
         }
     }
 
-    private fun nextRecordingFile(directory: File, timestamp: Long): File {
-        val base = "rec-${Formats.fileTimestamp(timestamp)}"
+    private fun nextRecordingFile(
+        directory: File,
+        timestamp: Long,
+        category: RecordingCategory
+    ): File {
+        val mark = if (category == RecordingCategory.NON_CODING) {
+            RecordingCategory.NON_CODING_FILE_MARK
+        } else {
+            ""
+        }
+        val base = "rec-${Formats.fileTimestamp(timestamp)}$mark"
         var file = File(directory, "$base.m4a")
         var index = 2
         while (file.exists()) {
@@ -177,8 +195,11 @@ class RecordingService : Service() {
         return file
     }
 
-    private fun startForegroundInternal(startWallClock: Long) {
-        val notification = buildNotification(startWallClock)
+    private fun startForegroundInternal(
+        startWallClock: Long,
+        category: RecordingCategory
+    ) {
+        val notification = buildNotification(startWallClock, category)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -190,7 +211,10 @@ class RecordingService : Service() {
         }
     }
 
-    private fun buildNotification(startWallClock: Long): Notification {
+    private fun buildNotification(
+        startWallClock: Long,
+        category: RecordingCategory
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             1,
@@ -213,7 +237,12 @@ class RecordingService : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_mic)
             .setColor(getColor(R.color.record_red))
-            .setContentTitle(getString(R.string.notification_title))
+            .setContentTitle(
+                getString(
+                    R.string.notification_title_category,
+                    getString(category.labelRes)
+                )
+            )
             .setContentText(getString(R.string.notification_text))
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -230,6 +259,7 @@ class RecordingService : Service() {
     companion object {
         const val ACTION_START = "com.example.voicenote.watch.action.START_RECORDING"
         const val ACTION_STOP = "com.example.voicenote.watch.action.STOP_RECORDING"
+        const val EXTRA_CATEGORY = "extra_category"
         private const val CHANNEL_ID = "recording"
         private const val NOTIFICATION_ID = 1001
 

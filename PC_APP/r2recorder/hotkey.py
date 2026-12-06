@@ -22,10 +22,12 @@ MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 
 RECORD_HOTKEY_ID = 0xA2F1
+NON_CODING_HOTKEY_ID = 0xA2F3
 SHOW_HOTKEY_ID = 0xA2F2
 _TEST_HOTKEY_ID = 0x5EED
 
 VK_F9 = 0x78
+VK_F10 = 0x79
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
 
@@ -139,6 +141,7 @@ class HotkeySpec:
 
 
 RECORD_HOTKEY_SPEC = HotkeySpec(0, VK_F9, "F9")
+NON_CODING_HOTKEY_SPEC = HotkeySpec(0, VK_F10, "F10")
 
 
 def hotkey_name_for_vk(vk: int) -> str | None:

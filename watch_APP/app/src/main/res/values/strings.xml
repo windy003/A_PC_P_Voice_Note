@@ -5,6 +5,9 @@
     <string name="status_ready">准备录音</string>
     <string name="status_starting">正在启动…</string>
     <string name="status_recording">正在录音</string>
+    <string name="status_recording_category">正在录音（%1$s）</string>
+    <string name="category_coding">代码录音</string>
+    <string name="category_non_coding">生活录音</string>
     <string name="status_upload_waiting">等待上传</string>
     <string name="status_uploading">正在上传</string>
     <string name="status_upload_done">已上传 ✓</string>
@@ -12,7 +15,35 @@
     <string name="status_permission">需要麦克风权限</string>
     <string name="status_no_config">未配置 OSS</string>
 
-    <string name="hint_tap_to_start">点按开始录音</string>
+    <string name="hint_tap_to_start">点按按钮开始录音</string>
+    <string name="hint_swipe_life">上滑：生活录音</string>
+    <string name="hint_swipe_coding">生活录音 → non-coding/</string>
+    <string name="hint_stop_any">点按停止并上传</string>
+    <string name="hint_browse">上滑：浏览录音</string>
+
+    <string name="browse_panel_title">浏览录音</string>
+    <string name="browse_life">浏览生活录音</string>
+    <string name="browse_coding">浏览代码录音</string>
+    <string name="browse_panel_hint">下滑关闭</string>
+    <string name="browse_title_count">%1$s · %2$d 条</string>
+    <string name="browse_sort_asc">时间正序 ↑</string>
+    <string name="browse_sort_desc">时间倒序 ↓</string>
+    <string name="browse_loading">正在加载…</string>
+    <string name="browse_tap_play">点按播放</string>
+    <string name="browse_downloading">正在下载…</string>
+    <string name="browse_playing">正在播放，点按停止</string>
+    <string name="browse_empty">没有录音</string>
+    <string name="browse_no_config">未配置 OSS</string>
+    <string name="browse_load_failed">加载失败：%1$s</string>
+    <string name="browse_play_failed">播放失败</string>
+    <string name="browse_row_subtitle">%1$s</string>
+    <string name="browse_delete_title">删除录音？</string>
+    <string name="browse_delete_message">%1$s\n将从阿里云 OSS 删除这条录音</string>
+    <string name="browse_delete_confirm">删除</string>
+    <string name="browse_deleting">正在删除…</string>
+    <string name="browse_deleted">已删除</string>
+    <string name="browse_delete_failed">删除失败：%1$s</string>
+    <string name="cancel">取消</string>
     <string name="hint_tap_to_stop">点按停止并上传</string>
     <string name="hint_permission">请允许使用麦克风</string>
     <string name="hint_no_config">请填写 watch_APP/.env 后重新构建</string>
@@ -31,6 +62,7 @@
     <string name="notification_channel_name">录音</string>
     <string name="notification_channel_description">录音进行中的通知</string>
     <string name="notification_title">正在录音</string>
+    <string name="notification_title_category">正在录音（%1$s）</string>
     <string name="notification_text">点按停止并上传</string>
     <string name="notification_stop">停止</string>
 

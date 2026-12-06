@@ -33,6 +33,27 @@ class UploadStatus(str, Enum):
         return cls.LOCAL
 
 
+class RecordingCategory(str, Enum):
+    """录音分类：代码相关 / 生活（非代码）相关。"""
+
+    CODING = "coding"
+    NON_CODING = "non-coding"
+
+    @classmethod
+    def parse(cls, value: object) -> "RecordingCategory":
+        if isinstance(value, cls):
+            return value
+        text = str(value or "").strip().lower()
+        for item in cls:
+            if text == item.value or text == item.name.lower():
+                return item
+        return cls.CODING
+
+    @property
+    def label(self) -> str:
+        return "代码录音" if self is RecordingCategory.CODING else "生活录音"
+
+
 class TranscriptStatus(str, Enum):
     NONE = "none"
     PENDING = "pending"
@@ -57,6 +78,7 @@ class Recording:
     created_at: int  # 毫秒时间戳
     duration_ms: int
     size_bytes: int
+    category: RecordingCategory = RecordingCategory.CODING
     status: UploadStatus = UploadStatus.LOCAL
     object_key: str | None = None
     remote_url: str | None = None
@@ -78,17 +100,19 @@ class Recording:
         data = asdict(self)
         data["status"] = self.status.value
         data["transcript_status"] = self.transcript_status.value
+        data["category"] = self.category.value
         return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Recording | None":
         try:
-            return cls(
+            recording = cls(
                 id=str(data["id"]),
                 file_name=str(data["file_name"]),
                 created_at=int(data.get("created_at", 0)),
                 duration_ms=int(data.get("duration_ms", 0)),
                 size_bytes=int(data.get("size_bytes", 0)),
+                category=RecordingCategory.parse(data.get("category")),
                 status=UploadStatus.parse(data.get("status")),
                 object_key=_optional_str(data.get("object_key")),
                 remote_url=_optional_str(data.get("remote_url")),
@@ -108,6 +132,24 @@ class Recording:
             )
         except (KeyError, TypeError, ValueError):
             return None
+        return _migrate_category(recording)
+
+
+def _migrate_category(recording: Recording) -> Recording:
+    """修正历史数据：对象位于 non-coding/ 下却记成代码录音的记录。"""
+    if recording.category is not RecordingCategory.CODING:
+        return recording
+    if _looks_like_non_coding(recording.object_key) or _looks_like_non_coding(
+        recording.remote_prefix
+    ):
+        return replace(recording, category=RecordingCategory.NON_CODING)
+    return recording
+
+
+def _looks_like_non_coding(key: str | None) -> bool:
+    if not key:
+        return False
+    return key.startswith("non-coding/") or "/non-coding/" in key
 
 
 def _optional_str(value: object) -> str | None:

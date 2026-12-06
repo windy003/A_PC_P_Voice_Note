@@ -3,6 +3,7 @@ package com.example.voicenote.watch
 import android.content.Context
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import com.example.voicenote.watch.data.RecordingCategory
 import com.example.voicenote.watch.oss.OssClient
 import com.example.voicenote.watch.util.Recordings
 import java.io.File
@@ -29,9 +30,11 @@ class UploadWorker(
             return Result.failure()
         }
 
+        // 生活录音的文件名带 -life 标记，据此决定上传到 non-coding/。
+        val category = RecordingCategory.fromFileName(file.name)
         WatchState.uploading()
         return try {
-            OssClient.upload(config, file, config.objectKeyFor(file.name))
+            OssClient.upload(config, file, config.objectKeyFor(file.name, category))
             file.delete()
             WatchState.uploaded()
             Result.success()

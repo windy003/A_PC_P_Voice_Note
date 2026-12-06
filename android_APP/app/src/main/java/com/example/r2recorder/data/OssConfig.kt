@@ -55,7 +55,30 @@ data class OssConfig(
             return prefix
         }
 
-    fun objectKeyFor(fileName: String): String = normalizedPrefix + fileName
+    /** 生活（非代码）录音的对象前缀：Bucket 根目录的 non-coding/。 */
+    val nonCodingPrefix: String
+        get() = NON_CODING_PREFIX
+
+    /** 旧版本曾把生活录音放在代码前缀下的 non-coding/ 子文件夹。 */
+    val legacyNonCodingPrefix: String
+        get() = normalizedPrefix + NON_CODING_PREFIX
+
+    fun prefixFor(category: RecordingCategory): String =
+        if (category == RecordingCategory.NON_CODING) nonCodingPrefix else normalizedPrefix
+
+    /** 判断记录中的前缀是否属于当前存储配置。 */
+    fun isKnownPrefix(prefix: String?, category: RecordingCategory): Boolean =
+        if (category == RecordingCategory.NON_CODING) {
+            // 同时兼容旧的 recordings/non-coding/ 位置，避免重复上传。
+            prefix == nonCodingPrefix || prefix == legacyNonCodingPrefix
+        } else {
+            prefix == normalizedPrefix
+        }
+
+    fun objectKeyFor(
+        fileName: String,
+        category: RecordingCategory = RecordingCategory.CODING
+    ): String = prefixFor(category) + fileName
 
     fun publicUrlFor(objectKey: String): String? {
         val base = publicBaseUrl.trim().trimEnd('/')
@@ -73,6 +96,8 @@ data class OssConfig(
 
     companion object {
         const val DEFAULT_PREFIX = "recordings/"
+        /** 生活（非代码）录音放在 Bucket 根目录的 non-coding 文件夹。 */
+        const val NON_CODING_PREFIX = "non-coding/"
 
         private fun encodeSegment(segment: String): String =
             URLEncoder.encode(segment, "UTF-8").replace("+", "%20")

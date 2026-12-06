@@ -7,6 +7,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -19,7 +20,7 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * 阿里云 OSS 的最小 REST 客户端，使用 OSS4-HMAC-SHA256（V4）签名。
- * 手表端只需要上传，所以这里只保留 PUT 上传的实现。
+ * 手表端需要上传、列出录音和下载播放。
  */
 object OssClient {
     private const val ALGORITHM = "OSS4-HMAC-SHA256"
@@ -29,6 +30,7 @@ object OssClient {
     private const val HEX = "0123456789abcdef"
     private const val UPPER_HEX = "0123456789ABCDEF"
     private const val CONTENT_TYPE = "audio/mp4"
+    private const val LIST_PAGE_SIZE = 1000
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -40,6 +42,18 @@ object OssClient {
         val retryable: Boolean
             get() = code == 408 || code == 429 || code >= 500
     }
+
+    data class RemoteObject(
+        val key: String,
+        val size: Long,
+        val lastModifiedMs: Long
+    )
+
+    private data class Target(
+        val url: HttpUrl,
+        val canonicalUri: String,
+        val canonicalQuery: String
+    )
 
     fun upload(config: OssConfig, file: File, objectKey: String) {
         val target = buildTarget(config, objectKey)
@@ -61,29 +75,138 @@ object OssClient {
         execute(request)
     }
 
-    private data class Target(
-        val url: HttpUrl,
-        val canonicalUri: String
-    )
+    /** 列出前缀下的全部对象（自动翻页）。 */
+    fun listObjects(config: OssConfig, prefix: String): List<RemoteObject> {
+        val result = mutableListOf<RemoteObject>()
+        var continuationToken: String? = null
+        do {
+            val query = linkedMapOf(
+                "list-type" to "2",
+                "max-keys" to LIST_PAGE_SIZE.toString()
+            )
+            if (prefix.isNotEmpty()) {
+                query["prefix"] = prefix
+            }
+            continuationToken?.let { query["continuation-token"] = it }
+            val body = execute(
+                signedRequest(config, "GET", buildTarget(config, null, query))
+            )
+            val (objects, nextToken) = parseListResponse(body)
+            result.addAll(objects)
+            continuationToken = nextToken
+        } while (continuationToken != null)
+        return result
+    }
 
-    private fun buildTarget(config: OssConfig, objectKey: String): Target {
+    /** 删除对象；对象本来就不存在（404）时视为成功。 */
+    fun deleteObject(config: OssConfig, objectKey: String) {
+        try {
+            execute(
+                signedRequest(
+                    config, "DELETE", buildTarget(config, objectKey, emptyMap())
+                )
+            )
+        } catch (e: OssException) {
+            if (e.code != 404) throw e
+        }
+    }
+
+    /** 把对象下载到本地文件；先写临时文件，成功后再替换。 */
+    fun download(config: OssConfig, objectKey: String, dest: File) {
+        val request = signedRequest(
+            config, "GET", buildTarget(config, objectKey, emptyMap())
+        )
+        val parent = dest.absoluteFile.parentFile
+        parent?.mkdirs()
+        val temp = File(parent, dest.name + ".part")
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw OssException(
+                        response.code,
+                        extractError(
+                            response.body?.string().orEmpty(),
+                            response.message
+                        )
+                    )
+                }
+                val body = response.body ?: throw IOException("响应内容为空")
+                body.byteStream().use { input ->
+                    temp.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+            if (!temp.renameTo(dest)) {
+                temp.copyTo(dest, overwrite = true)
+                temp.delete()
+            }
+        } finally {
+            if (temp.exists()) {
+                temp.delete()
+            }
+        }
+    }
+
+    private fun signedRequest(
+        config: OssConfig,
+        method: String,
+        target: Target
+    ): Request {
+        val amzDate = utcTimestamp()
+        val signedHeaders = TreeMap<String, String>().apply {
+            put("x-oss-content-sha256", UNSIGNED_PAYLOAD)
+            put("x-oss-date", amzDate)
+        }
+        val authorization = authorization(config, method, target, signedHeaders, amzDate)
+        val builder = Request.Builder()
+            .url(target.url)
+            .header("x-oss-content-sha256", UNSIGNED_PAYLOAD)
+            .header("x-oss-date", amzDate)
+            .header("Authorization", authorization)
+        return when (method) {
+            "GET" -> builder.get().build()
+            "DELETE" -> builder.delete().build()
+            else -> throw IllegalArgumentException("Unsupported method: $method")
+        }
+    }
+
+    private fun buildTarget(
+        config: OssConfig,
+        objectKey: String?,
+        query: Map<String, String> = emptyMap()
+    ): Target {
+        val canonicalQuery = canonicalQuery(query)
         val requestPath = requestPath(objectKey)
-        val url = HttpUrl.Builder()
+        val builder = HttpUrl.Builder()
             .scheme("https")
             .host(config.requestHost)
             .encodedPath(requestPath)
-            .build()
+        if (canonicalQuery.isNotEmpty()) {
+            builder.encodedQuery(canonicalQuery)
+        }
         return Target(
-            url = url,
-            canonicalUri = "/" + config.bucket + requestPath
+            url = builder.build(),
+            canonicalUri = "/" + config.bucket + requestPath,
+            canonicalQuery = canonicalQuery
         )
     }
 
-    private fun requestPath(objectKey: String): String {
+    private fun requestPath(objectKey: String?): String {
+        if (objectKey.isNullOrEmpty()) return "/"
         val segments = objectKey.split('/').filter { it.isNotEmpty() }
         if (segments.isEmpty()) return "/"
         return "/" + segments.joinToString("/") { uriEncode(it, ignoreSlashes = false) }
     }
+
+    private fun canonicalQuery(params: Map<String, String>): String =
+        params.entries
+            .map {
+                uriEncode(it.key, ignoreSlashes = false) to
+                    uriEncode(it.value, ignoreSlashes = false)
+            }
+            .sortedBy { it.first }
+            .joinToString("&") { (name, value) ->
+                if (value.isEmpty()) name else "$name=$value"
+            }
 
     private fun execute(request: Request): String {
         httpClient.newCall(request).execute().use { response ->
@@ -130,7 +253,7 @@ object OssClient {
         val canonicalRequest = buildString {
             append(method).append('\n')
             append(target.canonicalUri).append('\n')
-            append('\n') // 没有 query 参数
+            append(target.canonicalQuery).append('\n')
             // canonicalHeaders 已以换行结尾；再补两个换行对应
             // “CanonicalHeaders + \n + AdditionalHeaders(\"\") + \n + Payload”。
             append(canonicalHeaders).append('\n')
@@ -168,6 +291,71 @@ object OssClient {
             .sortedBy { it.first }
             .joinToString("") { (name, value) -> "$name:$value\n" }
     }
+
+    private fun parseListResponse(xml: String): Pair<List<RemoteObject>, String?> {
+        val objects = mutableListOf<RemoteObject>()
+        val contentsRegex = Regex(
+            "<Contents>(.*?)</Contents>",
+            setOf(RegexOption.DOT_MATCHES_ALL)
+        )
+        for (block in contentsRegex.findAll(xml)) {
+            val part = block.groupValues[1]
+            val key = Regex("<Key>(.*?)</Key>", setOf(RegexOption.DOT_MATCHES_ALL))
+                .find(part)?.groupValues?.get(1) ?: continue
+            val size = Regex("<Size>(\\d+)</Size>")
+                .find(part)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val lastModified = Regex(
+                "<LastModified>(.*?)</LastModified>",
+                setOf(RegexOption.DOT_MATCHES_ALL)
+            ).find(part)?.groupValues?.get(1)
+            objects.add(
+                RemoteObject(
+                    key = unescapeXml(key),
+                    size = size,
+                    lastModifiedMs = parseIsoMillis(lastModified)
+                )
+            )
+        }
+        val truncated = Regex("<IsTruncated>(.*?)</IsTruncated>")
+            .find(xml)?.groupValues?.get(1)?.trim()
+            ?.equals("true", ignoreCase = true) == true
+        val nextToken = if (truncated) {
+            Regex(
+                "<NextContinuationToken>(.*?)</NextContinuationToken>",
+                setOf(RegexOption.DOT_MATCHES_ALL)
+            ).find(xml)?.groupValues?.get(1)?.let(::unescapeXml)
+        } else {
+            null
+        }
+        return objects to nextToken
+    }
+
+    private fun parseIsoMillis(value: String?): Long {
+        val text = value?.trim().orEmpty()
+        if (text.isEmpty()) return 0L
+        val patterns = arrayOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        )
+        for (pattern in patterns) {
+            try {
+                val format = SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+                return format.parse(text)?.time ?: 0L
+            } catch (_: Exception) {
+                // 尝试下一个格式。
+            }
+        }
+        return 0L
+    }
+
+    private fun unescapeXml(value: String): String =
+        value.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
 
     private fun utcTimestamp(): String =
         SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", Locale.US).apply {
