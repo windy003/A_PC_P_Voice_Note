@@ -79,7 +79,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        versionName = "2026/12/6-1"
+        versionName = "2026/12/6-2"
 
         buildConfigField("String", "OSS_ENDPOINT", configValue("OSS_ENDPOINT").forBuildConfig())
         buildConfigField("String", "OSS_REGION", configValue("OSS_REGION").forBuildConfig())

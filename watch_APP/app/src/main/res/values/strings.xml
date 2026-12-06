@@ -24,6 +24,8 @@
     <string name="browse_panel_title">浏览录音</string>
     <string name="browse_life">浏览生活录音</string>
     <string name="browse_coding">浏览代码录音</string>
+    <string name="browse_category_count">%1$s · %2$d</string>
+    <string name="browse_category_count_loading">%1$s · …</string>
     <string name="browse_panel_hint">下滑关闭</string>
     <string name="browse_title_count">%1$s · %2$d 条</string>
     <string name="browse_sort_asc">时间正序 ↑</string>
@@ -36,7 +38,14 @@
     <string name="browse_no_config">未配置 OSS</string>
     <string name="browse_load_failed">加载失败：%1$s</string>
     <string name="browse_play_failed">播放失败</string>
-    <string name="browse_row_subtitle">%1$s</string>
+    <string name="browse_row_subtitle">%1$s · %2$s</string>
+    <string name="browse_syncing">正在同步…</string>
+    <string name="browse_synced">已同步</string>
+    <string name="browse_synced_downloaded">已同步，新增 %1$d 条</string>
+    <string name="browse_sync_failed">同步失败：%1$s</string>
+    <string name="upload_status_local">待上传</string>
+    <string name="upload_status_uploading">上传中</string>
+    <string name="upload_status_uploaded">已上传</string>
     <string name="browse_delete_title">删除录音？</string>
     <string name="browse_delete_message">%1$s\n将从阿里云 OSS 删除这条录音</string>
     <string name="browse_delete_confirm">删除</string>

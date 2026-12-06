@@ -17,9 +17,13 @@ import android.os.IBinder
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.example.voicenote.watch.data.RecordingCategory
+import com.example.voicenote.watch.data.UploadStatus
+import com.example.voicenote.watch.data.WatchRecording
+import com.example.voicenote.watch.data.WatchRecordingRepository
 import com.example.voicenote.watch.util.Formats
 import com.example.voicenote.watch.util.Recordings
 import java.io.File
+import java.util.UUID
 
 /**
  * 录音前台服务：录音结束后立即把文件交给 UploadScheduler 上传。
@@ -119,6 +123,7 @@ class RecordingService : Service() {
         val activeRecorder = recorder
         val file = currentFile
         val startElapsed = startedAtElapsed
+        val startWallClock = startedAtWallClock
         recorder = null
         currentFile = null
         startedAtElapsed = 0L
@@ -140,8 +145,22 @@ class RecordingService : Service() {
                 file.delete()
                 WatchState.failed(getString(R.string.err_too_short))
             } else {
+                val item = WatchRecording(
+                    id = UUID.randomUUID().toString(),
+                    fileName = file.name,
+                    createdAt = startWallClock,
+                    durationMs = durationMs,
+                    sizeBytes = file.length(),
+                    category = RecordingCategory.fromFileName(file.name),
+                    status = UploadStatus.LOCAL
+                )
+                WatchRecordingRepository.get(this).add(item)
                 WatchState.stopped()
-                UploadScheduler.enqueue(this, file)
+                if (WatchConfig.isReady) {
+                    UploadScheduler.enqueue(this, item.id)
+                } else {
+                    WatchState.setMessage(getString(R.string.hint_no_config))
+                }
             }
         } else {
             file?.delete()

@@ -18,9 +18,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.voicenote.watch.data.RecordingCategory
+import com.example.voicenote.watch.data.WatchRecordingRepository
 import com.example.voicenote.watch.databinding.ActivityMainBinding
+import com.example.voicenote.watch.sync.WatchSyncManager
 import com.example.voicenote.watch.util.Formats
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
@@ -34,6 +39,7 @@ class MainActivity : ComponentActivity() {
     private var keepScreenOn = false
     private var selectedCategory = RecordingCategory.CODING
     private var browsePanelVisible = false
+    private var syncJob: Job? = null
     private val swipeDetector by lazy { buildSwipeDetector() }
 
     private val ticker = object : Runnable {
@@ -88,6 +94,12 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // 与手机 / PC 一致：打开应用时做一次云端 -> 本地同步并上传待上传录音。
+        refreshLibrary()
+    }
+
     override fun onStart() {
         super.onStart()
         handler.post(ticker)
@@ -101,6 +113,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(ticker)
+        syncJob?.cancel()
         super.onDestroy()
     }
 
@@ -209,11 +222,68 @@ class MainActivity : ComponentActivity() {
         }
         browsePanelVisible = true
         binding.browsePanel.isVisible = true
+        refreshLibrary()
     }
 
     private fun hideBrowsePanel() {
         browsePanelVisible = false
         binding.browsePanel.isVisible = false
+    }
+
+    /** 本地库同步 + 更新两个文件夹的条目数。 */
+    private fun refreshLibrary() {
+        loadBrowseCounts()
+        if (!WatchConfig.isReady) return
+        if (syncJob?.isActive == true) return
+        syncJob = lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { WatchSyncManager.sync(this@MainActivity) }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            UploadScheduler.enqueuePending(this@MainActivity)
+            loadBrowseCounts()
+        }
+    }
+
+    /** 统计两个文件夹的本地录音总数并显示在按钮标题后面。 */
+    private fun loadBrowseCounts() {
+        val records = WatchRecordingRepository.get(this).snapshot()
+        updateBrowseLabels(
+            mapOf(
+                RecordingCategory.CODING to records.count {
+                    it.category == RecordingCategory.CODING
+                },
+                RecordingCategory.NON_CODING to records.count {
+                    it.category == RecordingCategory.NON_CODING
+                }
+            )
+        )
+    }
+
+    private fun updateBrowseLabels(
+        counts: Map<RecordingCategory, Int>?,
+        loading: Boolean = false
+    ) {
+        val life = getString(R.string.browse_life)
+        val coding = getString(R.string.browse_coding)
+        binding.btnBrowseLife.text = when {
+            counts != null -> getString(
+                R.string.browse_category_count,
+                life,
+                counts[RecordingCategory.NON_CODING] ?: 0
+            )
+            loading -> getString(R.string.browse_category_count_loading, life)
+            else -> life
+        }
+        binding.btnBrowseCoding.text = when {
+            counts != null -> getString(
+                R.string.browse_category_count,
+                coding,
+                counts[RecordingCategory.CODING] ?: 0
+            )
+            loading -> getString(R.string.browse_category_count_loading, coding)
+            else -> coding
+        }
     }
 
     private fun openBrowse(category: RecordingCategory) {

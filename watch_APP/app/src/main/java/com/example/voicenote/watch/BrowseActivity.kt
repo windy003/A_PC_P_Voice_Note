@@ -12,36 +12,32 @@ import androidx.activity.ComponentActivity
 import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
 import com.example.voicenote.watch.data.RecordingCategory
+import com.example.voicenote.watch.data.UploadStatus
+import com.example.voicenote.watch.data.WatchRecording
+import com.example.voicenote.watch.data.WatchRecordingRepository
 import com.example.voicenote.watch.databinding.ActivityBrowseBinding
 import com.example.voicenote.watch.oss.OssClient
+import com.example.voicenote.watch.sync.WatchSyncManager
 import com.example.voicenote.watch.util.Formats
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.util.Locale
 
 /**
- * 浏览并播放 OSS 上的录音。支持按时间正序 / 倒序排列。
- * 点击条目时临时下载到缓存目录，再交给 MediaPlayer 播放。
+ * 浏览并播放本地录音库。打开页面时与云端做一次增量同步，
+ * 支持按时间正序 / 倒序排列，长按可删除。
  */
 class BrowseActivity : ComponentActivity() {
 
     private lateinit var binding: ActivityBrowseBinding
     private var category = RecordingCategory.CODING
     private var sortDescending = false
-    private var recordings: List<RemoteRecording> = emptyList()
+    private var recordings: List<WatchRecording> = emptyList()
     private var adapter: BrowseAdapter? = null
-    private var loadJob: Job? = null
+    private var syncJob: Job? = null
     private var player: MediaPlayer? = null
-    private var playingKey: String? = null
-
-    private data class RemoteRecording(
-        val key: String,
-        val size: Long,
-        val timeMs: Long
-    )
+    private var playingId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,11 +55,12 @@ class BrowseActivity : ComponentActivity() {
         }
         binding.listView.setOnItemLongClickListener { _, _, position, _ ->
             val item = itemAt(position) ?: return@setOnItemLongClickListener false
-            // 长按弹出删除确认。
             confirmDelete(item)
             true
         }
-        loadRecordings()
+
+        loadLocal()
+        syncFromCloud()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -77,12 +74,11 @@ class BrowseActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        loadJob?.cancel()
-        File(cacheDir, CACHE_DIR).deleteRecursively()
+        syncJob?.cancel()
         super.onDestroy()
     }
 
-    private fun itemAt(position: Int): RemoteRecording? {
+    private fun itemAt(position: Int): WatchRecording? {
         val current = adapter ?: return null
         return if (position in 0 until current.count) {
             current.getItem(position)
@@ -92,61 +88,52 @@ class BrowseActivity : ComponentActivity() {
     }
 
     // ------------------------------------------------------------------ 列表
-    private fun loadRecordings() {
+    private fun loadLocal() {
+        recordings = WatchRecordingRepository.get(this)
+            .snapshot()
+            .filter { it.category == category }
+        renderList()
+    }
+
+    private fun syncFromCloud() {
         val config = WatchConfig.oss
         if (!config.isComplete) {
-            showError(getString(R.string.browse_no_config))
+            binding.statusText.setText(R.string.browse_no_config)
             return
         }
-        binding.statusText.setText(R.string.browse_loading)
-        loadJob = lifecycleScope.launch {
+        binding.statusText.setText(R.string.browse_syncing)
+        syncJob = lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val merged = LinkedHashMap<String, OssClient.RemoteObject>()
-                    for (prefix in listOf(
-                        config.normalizedPrefix,
-                        config.nonCodingPrefix
-                    )) {
-                        OssClient.listObjects(config, prefix).forEach {
-                            merged.putIfAbsent(it.key, it)
-                        }
-                    }
-                    merged.values
-                        .filter {
-                            isAudio(it.key) &&
-                                config.categoryFor(it.key) == category
-                        }
-                        .map {
-                            RemoteRecording(
-                                key = it.key,
-                                size = it.size,
-                                timeMs = Formats.keyTimeMs(it.key)
-                                    ?: it.lastModifiedMs
-                            )
-                        }
-                }
+                runCatching { WatchSyncManager.sync(this@BrowseActivity) }
             }
             if (isFinishing || isDestroyed) return@launch
-            result.onSuccess {
-                recordings = it
-                binding.statusText.text = ""
-                renderList()
-            }.onFailure {
-                showError(
-                    getString(
-                        R.string.browse_load_failed,
-                        it.message ?: getString(R.string.err_upload_network)
+            UploadScheduler.enqueuePending(this@BrowseActivity)
+            loadLocal()
+            result.onSuccess { syncResult ->
+                binding.statusText.text = when {
+                    syncResult.error != null -> getString(
+                        R.string.browse_sync_failed, syncResult.error
                     )
+                    syncResult.downloaded > 0 -> getString(
+                        R.string.browse_synced_downloaded,
+                        syncResult.downloaded
+                    )
+                    else -> getString(R.string.browse_synced)
+                }
+            }.onFailure {
+                binding.statusText.text = getString(
+                    R.string.browse_sync_failed,
+                    it.message ?: getString(R.string.err_upload_network)
                 )
             }
         }
     }
 
-    private fun sortedRecordings(): List<RemoteRecording> {
-        val comparator: Comparator<RemoteRecording> = if (sortDescending) {
-            compareByDescending { it.timeMs }
+    private fun sortedRecordings(): List<WatchRecording> {
+        val comparator: Comparator<WatchRecording> = if (sortDescending) {
+            compareByDescending { it.createdAt }
         } else {
-            compareBy { it.timeMs }
+            compareBy { it.createdAt }
         }
         return recordings.sortedWith(comparator)
     }
@@ -166,7 +153,7 @@ class BrowseActivity : ComponentActivity() {
         binding.listView.isVisible = items.isNotEmpty()
         adapter = BrowseAdapter(items)
         binding.listView.adapter = adapter
-        if (items.isNotEmpty() && playingKey == null) {
+        if (items.isNotEmpty() && playingId == null) {
             binding.statusText.setText(R.string.browse_tap_play)
         }
     }
@@ -176,19 +163,20 @@ class BrowseActivity : ComponentActivity() {
         renderList()
     }
 
-    private fun showError(message: String) {
-        recordings = emptyList()
-        binding.emptyText.isVisible = true
-        binding.listView.isVisible = false
-        binding.statusText.text = message
-    }
+    private fun statusLabel(status: UploadStatus): String = getString(
+        when (status) {
+            UploadStatus.LOCAL -> R.string.upload_status_local
+            UploadStatus.UPLOADING -> R.string.upload_status_uploading
+            UploadStatus.UPLOADED -> R.string.upload_status_uploaded
+        }
+    )
 
     private inner class BrowseAdapter(
-        private val items: List<RemoteRecording>
+        private val items: List<WatchRecording>
     ) : BaseAdapter() {
         override fun getCount(): Int = items.size
 
-        override fun getItem(position: Int): RemoteRecording = items[position]
+        override fun getItem(position: Int): WatchRecording = items[position]
 
         override fun getItemId(position: Int): Long = position.toLong()
 
@@ -201,28 +189,31 @@ class BrowseActivity : ComponentActivity() {
                 R.layout.item_browse_recording, parent, false
             )
             val item = items[position]
-            val playing = item.key == playingKey
+            val playing = item.id == playingId
             val title = view.findViewById<TextView>(R.id.rowTitle)
-            title.text = (if (playing) "▶ " else "") + Formats.dateTime(item.timeMs)
+            title.text = (if (playing) "▶ " else "") + Formats.dateTime(item.createdAt)
             title.setTextColor(
                 getColor(
                     if (playing) R.color.status_ok else R.color.watch_text_primary
                 )
             )
-            view.findViewById<TextView>(R.id.rowSubtitle).text =
-                getString(R.string.browse_row_subtitle, Formats.size(item.size))
+            view.findViewById<TextView>(R.id.rowSubtitle).text = getString(
+                R.string.browse_row_subtitle,
+                Formats.size(item.sizeBytes),
+                statusLabel(item.status)
+            )
             return view
         }
     }
 
     // ------------------------------------------------------------------ 删除
-    private fun confirmDelete(item: RemoteRecording) {
+    private fun confirmDelete(item: WatchRecording) {
         AlertDialog.Builder(this)
             .setTitle(R.string.browse_delete_title)
             .setMessage(
                 getString(
                     R.string.browse_delete_message,
-                    Formats.dateTime(item.timeMs)
+                    Formats.dateTime(item.createdAt)
                 )
             )
             .setNegativeButton(R.string.cancel, null)
@@ -232,27 +223,29 @@ class BrowseActivity : ComponentActivity() {
             .show()
     }
 
-    private fun deleteRecording(item: RemoteRecording) {
-        val config = WatchConfig.oss
-        if (!config.isComplete) {
-            binding.statusText.setText(R.string.browse_no_config)
-            return
-        }
-        if (playingKey == item.key) {
+    private fun deleteRecording(item: WatchRecording) {
+        if (playingId == item.id) {
             stopPlayback()
         }
+        // 取消可能还在进行中的上传任务。
+        UploadScheduler.cancel(this, item.id)
         binding.statusText.setText(R.string.browse_deleting)
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    OssClient.deleteObject(config, item.key)
-                    cacheFileFor(item.key).delete()
+                    if (!item.objectKey.isNullOrBlank()) {
+                        val config = WatchConfig.oss
+                        check(config.isComplete) { "未配置 OSS" }
+                        OssClient.deleteObject(config, item.objectKey)
+                    }
+                    item.localFile(this@BrowseActivity).delete()
+                    WatchRecordingRepository.get(this@BrowseActivity)
+                        .delete(item.id)
                 }
             }
             if (isFinishing || isDestroyed) return@launch
             result.onSuccess {
-                recordings = recordings.filterNot { it.key == item.key }
-                renderList()
+                loadLocal()
                 binding.statusText.setText(R.string.browse_deleted)
             }.onFailure {
                 binding.statusText.text = getString(
@@ -263,51 +256,41 @@ class BrowseActivity : ComponentActivity() {
         }
     }
 
-    private fun cacheFileFor(key: String): File =
-        File(
-            File(cacheDir, CACHE_DIR),
-            Integer.toHexString(key.hashCode()) + ".m4a"
-        )
-
     // ------------------------------------------------------------------ 播放
-    private fun play(item: RemoteRecording) {
-        if (playingKey == item.key) {
+    private fun play(item: WatchRecording) {
+        if (playingId == item.id) {
             stopPlayback()
             binding.statusText.setText(R.string.browse_tap_play)
             return
         }
         stopPlayback()
 
+        val file = item.localFile(this)
+        if (file.isFile) {
+            startPlayback(item, file)
+            return
+        }
+        // 本地文件缺失但已上传过：按对象键补下载一次。
+        val objectKey = item.objectKey
         val config = WatchConfig.oss
-        if (!config.isComplete) {
-            binding.statusText.setText(R.string.browse_no_config)
+        if (objectKey.isNullOrBlank() || !config.isComplete) {
+            binding.statusText.setText(R.string.browse_play_failed)
             return
         }
         binding.statusText.setText(R.string.browse_downloading)
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val directory = File(cacheDir, CACHE_DIR).apply { mkdirs() }
-                    val file = cacheFileFor(item.key)
-                    // 手表存储有限，只保留当前正在播放的缓存。
-                    directory.listFiles()?.forEach {
-                        if (it.absolutePath != file.absolutePath) it.delete()
-                    }
-                    if (!file.isFile || file.length() <= 0) {
-                        OssClient.download(config, item.key, file)
-                    }
-                    file
-                }
+                runCatching { OssClient.download(config, objectKey, file) }
             }
             if (isFinishing || isDestroyed) return@launch
-            result.onSuccess { startPlayback(item, it) }
+            result.onSuccess { startPlayback(item, file) }
                 .onFailure {
                     binding.statusText.setText(R.string.browse_play_failed)
                 }
         }
     }
 
-    private fun startPlayback(item: RemoteRecording, file: File) {
+    private fun startPlayback(item: WatchRecording, file: java.io.File) {
         val mediaPlayer = MediaPlayer()
         try {
             mediaPlayer.setAudioAttributes(
@@ -329,7 +312,7 @@ class BrowseActivity : ComponentActivity() {
             mediaPlayer.prepare()
             mediaPlayer.start()
             player = mediaPlayer
-            playingKey = item.key
+            playingId = item.id
             binding.statusText.setText(R.string.browse_playing)
             adapter?.notifyDataSetChanged()
         } catch (_: Exception) {
@@ -346,21 +329,12 @@ class BrowseActivity : ComponentActivity() {
         }
         player?.release()
         player = null
-        playingKey = null
+        playingId = null
         adapter?.notifyDataSetChanged()
-    }
-
-    private fun isAudio(key: String): Boolean {
-        val extension = key.substringAfterLast('.', "").lowercase(Locale.US)
-        return extension in AUDIO_SUFFIXES
     }
 
     companion object {
         const val EXTRA_CATEGORY = "extra_category"
         private const val KEY_SORT_DESC = "sort_desc"
-        private const val CACHE_DIR = "browse"
-        private val AUDIO_SUFFIXES = setOf(
-            "m4a", "mp4", "aac", "wav", "mp3", "flac", "ogg"
-        )
     }
 }

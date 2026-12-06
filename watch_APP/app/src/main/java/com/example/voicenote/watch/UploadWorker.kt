@@ -3,61 +3,125 @@ package com.example.voicenote.watch
 import android.content.Context
 import androidx.work.Worker
 import androidx.work.WorkerParameters
-import com.example.voicenote.watch.data.RecordingCategory
+import com.example.voicenote.watch.data.UploadStatus
+import com.example.voicenote.watch.data.WatchRecordingRepository
 import com.example.voicenote.watch.oss.OssClient
-import com.example.voicenote.watch.util.Recordings
-import java.io.File
 import java.io.IOException
 
-/** 上传单个录音文件，成功后删除本地文件。 */
+/** 上传单条录音，成功后保留本地文件并记录已上传状态（与手机端一致）。 */
 class UploadWorker(
     appContext: Context,
     params: WorkerParameters
 ) : Worker(appContext, params) {
 
     override fun doWork(): Result {
-        val fileName = inputData.getString(KEY_FILE_NAME)
+        val id = inputData.getString(KEY_RECORDING_ID)
             ?: return Result.failure()
-        val file = File(Recordings.dir(applicationContext), fileName)
-        if (!file.isFile) {
-            // 已经上传并删除，或录音被放弃。
+        val repository = WatchRecordingRepository.get(applicationContext)
+        val recording = repository.get(id) ?: return Result.success()
+        if (recording.status == UploadStatus.UPLOADED) {
             return Result.success()
+        }
+
+        val file = recording.localFile(applicationContext)
+        if (!file.isFile) {
+            repository.update(id) {
+                it.copy(
+                    status = UploadStatus.LOCAL,
+                    error = applicationContext.getString(
+                        R.string.err_upload_file_missing
+                    )
+                )
+            }
+            WatchState.uploadFailed(
+                applicationContext.getString(R.string.err_upload_file_missing)
+            )
+            return Result.failure()
         }
 
         val config = WatchConfig.oss
         if (!config.isComplete) {
-            WatchState.uploadFailed(applicationContext.getString(R.string.err_upload_no_config))
+            val message = applicationContext.getString(
+                R.string.err_upload_no_config
+            )
+            repository.update(id) {
+                it.copy(status = UploadStatus.LOCAL, error = message)
+            }
+            WatchState.uploadFailed(message)
             return Result.failure()
         }
 
-        // 生活录音的文件名带 -life 标记，据此决定上传到 non-coding/。
-        val category = RecordingCategory.fromFileName(file.name)
+        repository.update(id) {
+            it.copy(status = UploadStatus.UPLOADING, error = null)
+        }
+        val objectKey = config.objectKeyFor(recording.fileName, recording.category)
         WatchState.uploading()
         return try {
-            OssClient.upload(config, file, config.objectKeyFor(file.name, category))
-            file.delete()
+            OssClient.upload(config, file, objectKey)
+            if (repository.get(id) == null) {
+                // 上传过程中这条录音被删除了，把刚上传的对象再删掉。
+                runCatching { OssClient.deleteObject(config, objectKey) }
+                return Result.success()
+            }
+            repository.update(id) {
+                it.copy(
+                    status = UploadStatus.UPLOADED,
+                    objectKey = objectKey,
+                    error = null,
+                    remoteBucket = config.bucket,
+                    remotePrefix = config.prefixFor(recording.category),
+                    remoteEndpoint = config.endpointHost
+                )
+            }
             WatchState.uploaded()
             Result.success()
         } catch (e: OssClient.OssException) {
             if (e.retryable) {
-                WatchState.uploadWaiting(applicationContext.getString(R.string.err_upload_network))
+                repository.update(id) {
+                    it.copy(
+                        status = UploadStatus.LOCAL,
+                        error = applicationContext.getString(
+                            R.string.err_upload_network
+                        )
+                    )
+                }
+                WatchState.uploadWaiting(
+                    applicationContext.getString(R.string.err_upload_network)
+                )
                 Result.retry()
             } else {
-                WatchState.uploadFailed(e.message ?: e.detail)
+                val message = e.message ?: e.detail
+                repository.update(id) {
+                    it.copy(status = UploadStatus.LOCAL, error = message)
+                }
+                WatchState.uploadFailed(message)
                 Result.failure()
             }
         } catch (e: IOException) {
-            WatchState.uploadWaiting(applicationContext.getString(R.string.err_upload_network))
+            repository.update(id) {
+                it.copy(
+                    status = UploadStatus.LOCAL,
+                    error = applicationContext.getString(
+                        R.string.err_upload_network
+                    )
+                )
+            }
+            WatchState.uploadWaiting(
+                applicationContext.getString(R.string.err_upload_network)
+            )
             Result.retry()
         } catch (e: Exception) {
-            WatchState.uploadFailed(
-                e.message ?: applicationContext.getString(R.string.status_upload_failed)
-            )
+            val message = e.message
+                ?: applicationContext.getString(R.string.status_upload_failed)
+            repository.update(id) {
+                it.copy(status = UploadStatus.LOCAL, error = message)
+            }
+            WatchState.uploadFailed(message)
             Result.failure()
         }
     }
 
     companion object {
-        const val KEY_FILE_NAME = "file_name"
+        const val KEY_RECORDING_ID = "recording_id"
     }
 }

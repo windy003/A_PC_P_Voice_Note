@@ -69,6 +69,21 @@ data class OssConfig(
     fun prefixFor(category: RecordingCategory): String =
         if (category == RecordingCategory.NON_CODING) nonCodingPrefix else normalizedPrefix
 
+    /** 判断记录中的前缀是否属于当前存储配置。 */
+    fun isKnownPrefix(prefix: String?, category: RecordingCategory): Boolean =
+        if (category == RecordingCategory.NON_CODING) {
+            prefix == nonCodingPrefix || prefix == legacyNonCodingPrefix
+        } else {
+            prefix == normalizedPrefix
+        }
+
+    /** 对象实际所在的前缀，兼容旧版的 recordings/non-coding/。 */
+    fun remotePrefixFor(objectKey: String): String = when {
+        objectKey.startsWith(legacyNonCodingPrefix) -> legacyNonCodingPrefix
+        objectKey.startsWith(nonCodingPrefix) -> nonCodingPrefix
+        else -> normalizedPrefix
+    }
+
     /** 根据对象键判断录音分类，兼容旧版的 recordings/non-coding/。 */
     fun categoryFor(objectKey: String): RecordingCategory =
         if (objectKey.startsWith(nonCodingPrefix) ||

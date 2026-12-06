@@ -8,18 +8,20 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
-import com.example.voicenote.watch.util.Recordings
-import java.io.File
+import com.example.voicenote.watch.data.UploadStatus
+import com.example.voicenote.watch.data.WatchRecordingRepository
 import java.util.concurrent.TimeUnit
 
-/** 把录音文件排队交给 WorkManager 上传（等待网络、失败自动退避重试）。 */
+/** 把录音排队交给 WorkManager 上传（等待网络、失败自动退避重试）。 */
 object UploadScheduler {
     private const val WORK_PREFIX = "watch-upload-"
     private const val TAG = "oss-upload"
 
-    fun enqueue(context: Context, file: File) {
+    fun enqueue(context: Context, recordingId: String) {
         val request = OneTimeWorkRequestBuilder<UploadWorker>()
-            .setInputData(workDataOf(UploadWorker.KEY_FILE_NAME to file.name))
+            .setInputData(
+                workDataOf(UploadWorker.KEY_RECORDING_ID to recordingId)
+            )
             .setConstraints(
                 Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -30,33 +32,31 @@ object UploadScheduler {
             .build()
 
         WorkManager.getInstance(context).enqueueUniqueWork(
-            WORK_PREFIX + file.name,
+            WORK_PREFIX + recordingId,
             ExistingWorkPolicy.KEEP,
             request
         )
         WatchState.uploadWaiting(context.getString(R.string.hint_upload_waiting))
     }
 
-    /**
-     * 启动时把上次异常退出留下的录音重新加入上传队列。
-     * 正在录制的文件会被跳过。
-     */
+    fun cancel(context: Context, recordingId: String) {
+        WorkManager.getInstance(context)
+            .cancelUniqueWork(WORK_PREFIX + recordingId)
+    }
+
+    /** 把还没有上传成功的本地录音重新加入上传队列。 */
     fun enqueuePending(context: Context) {
         if (!WatchConfig.isReady) return
         val state = WatchState.state.value
         if (state.recording || state.starting) return
 
-        val files = Recordings.dir(context).listFiles { file ->
-            file.isFile &&
-                file.extension.equals("m4a", ignoreCase = true) &&
-                file.name != state.activeFileName
-        } ?: return
-
-        val now = System.currentTimeMillis()
-        files.forEach { file ->
-            // 刚写入的文件可能还在收尾，留一点缓冲。
-            if (now - file.lastModified() < 2_000) return@forEach
-            enqueue(context, file)
+        val repository = WatchRecordingRepository.get(context)
+        repository.snapshot().forEach { recording ->
+            if (recording.status == UploadStatus.LOCAL &&
+                recording.localFile(context).isFile
+            ) {
+                enqueue(context, recording.id)
+            }
         }
     }
 }
