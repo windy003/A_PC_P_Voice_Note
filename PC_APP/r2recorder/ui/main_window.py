@@ -72,7 +72,10 @@ class MainWindow(tk.Tk):
         self.theme = theme
         self.repository = RecordingRepository()
         self.recorder = audio.Recorder()
-        self.player = audio.Player(CACHE_DIR)
+        self.player = audio.Player(
+            CACHE_DIR,
+            can_refresh=lambda: not self.recorder.active,
+        )
         self.uploader = UploadManager(self.repository, self._config_provider)
         self.sync_manager = SyncManager(
             self.repository,

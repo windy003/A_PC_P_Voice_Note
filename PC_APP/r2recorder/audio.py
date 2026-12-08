@@ -312,6 +312,69 @@ def load_audio(path: str | Path, cache_dir: str | Path):
     raise AudioError(f"不支持的音频格式：{suffix or '未知'}")
 
 
+def _wasapi_output_device() -> int | None:
+    """返回 WASAPI 宿主 API 的默认输出设备索引；不可用时返回 None。
+
+    MME（sounddevice 在 Windows 上的默认宿主 API）不会可靠地唤醒蓝牙/
+    节能类音频端点，表现为“播放成功但没有声音”，因此播放优先走 WASAPI。
+    """
+    if sd is None:
+        return None
+    try:
+        for api in sd.query_hostapis():
+            if "WASAPI" not in api["name"]:
+                continue
+            index = api.get("default_output_device")
+            if isinstance(index, int) and index >= 0:
+                return index
+    except Exception:
+        pass
+    return None
+
+
+def _refresh_portaudio() -> None:
+    """重新初始化 PortAudio，刷新设备列表与默认设备。
+
+    托盘程序可能运行数天，期间切换/断开蓝牙耳机会让设备索引过期，
+    重初始化后才能拿到当前的默认输出设备。
+    """
+    if sd is None:
+        return
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
+
+
+def _resample(samples, samplerate: int, target_rate: int):
+    """线性插值重采样（语音足够用）。
+
+    WASAPI 共享模式要求采样率与设备混音格式一致，否则打不开输出流。
+    """
+    if np is None or samplerate <= 0 or target_rate <= 0 or samplerate == target_rate:
+        return samples
+    array = np.asarray(samples)
+    if array.shape[0] <= 1:
+        return samples
+    count = int(round((array.shape[0] / float(samplerate)) * target_rate))
+    if count <= 0:
+        return samples
+    source = np.linspace(0.0, array.shape[0] - 1, num=array.shape[0], dtype=np.float64)
+    target = np.linspace(0.0, array.shape[0] - 1, num=count, dtype=np.float64)
+    if array.ndim > 1:
+        result = np.empty((count, array.shape[1]), dtype=np.float64)
+        for channel in range(array.shape[1]):
+            result[:, channel] = np.interp(target, source, array[:, channel])
+    else:
+        result = np.interp(target, source, array)
+    result = np.rint(result)
+    if np.issubdtype(array.dtype, np.integer):
+        limits = np.iinfo(array.dtype)
+        result = np.clip(result, limits.min, limits.max)
+    return np.ascontiguousarray(result, dtype=array.dtype)
+
+
 class _Playback:
     __slots__ = ("path", "stop_event")
 
@@ -323,10 +386,31 @@ class _Playback:
 class Player:
     """同一时间只播放一条录音，通过 sounddevice 异步播放。"""
 
-    def __init__(self, cache_dir: str | Path):
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        can_refresh: Callable[[], bool] | None = None,
+    ):
         self._cache_dir = Path(cache_dir)
         self._lock = threading.Lock()
         self._token: _Playback | None = None
+        # 重新初始化 PortAudio 会关闭已打开的输入流，录音中不能刷新。
+        self._can_refresh = can_refresh
+
+    def _prepare_output(self, samplerate: int) -> tuple[int | None, int]:
+        """选择 WASAPI 默认输出设备，并把采样率对齐到设备混音格式。"""
+        if self._can_refresh is None or self._can_refresh():
+            _refresh_portaudio()
+        device = _wasapi_output_device()
+        if device is None:
+            return None, samplerate
+        try:
+            device_rate = int(
+                round(float(sd.query_devices(device)["default_samplerate"]))
+            )
+        except Exception:
+            return None, samplerate
+        return device, device_rate if device_rate > 0 else samplerate
 
     def play(
         self,
@@ -350,13 +434,26 @@ class Player:
                 samples, samplerate = load_audio(target, self._cache_dir)
                 if token.stop_event.is_set():
                     return
+                device, play_rate = self._prepare_output(samplerate)
+                samples = _resample(samples, samplerate, play_rate)
+                if token.stop_event.is_set():
+                    return
                 if on_started is not None:
                     try:
                         on_started()
                     except Exception:
                         pass
-                sd.play(samples, samplerate)
-                sd.wait()
+                try:
+                    sd.play(samples, play_rate, device=device)
+                    sd.wait()
+                except sd.PortAudioError:
+                    if token.stop_event.is_set():
+                        return
+                    # 设备可能在运行期间被切换或移除，刷新后再试一次。
+                    device, play_rate = self._prepare_output(samplerate)
+                    samples = _resample(samples, samplerate, play_rate)
+                    sd.play(samples, play_rate, device=device)
+                    sd.wait()
             except Exception as exc:
                 error = str(exc) or exc.__class__.__name__
             finally:
