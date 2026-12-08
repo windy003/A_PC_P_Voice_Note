@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,8 @@ try:
     import sounddevice as sd
 except Exception:  # pragma: no cover - 环境相关
     sd = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
 
 AUDIO_AVAILABLE = sd is not None and np is not None
 FFMPEG_PATH = shutil.which("ffmpeg")
@@ -403,13 +406,19 @@ class Player:
             _refresh_portaudio()
         device = _wasapi_output_device()
         if device is None:
+            logger.info("播放输出设备：未找到 WASAPI，使用系统默认设备")
             return None, samplerate
         try:
-            device_rate = int(
-                round(float(sd.query_devices(device)["default_samplerate"]))
-            )
+            info = sd.query_devices(device)
+            device_rate = int(round(float(info["default_samplerate"])))
         except Exception:
             return None, samplerate
+        logger.info(
+            "播放输出设备：%s（WASAPI 设备 %s，混音采样率 %s Hz）",
+            info["name"],
+            device,
+            device_rate,
+        )
         return device, device_rate if device_rate > 0 else samplerate
 
     def play(
@@ -438,6 +447,12 @@ class Player:
                 samples = _resample(samples, samplerate, play_rate)
                 if token.stop_event.is_set():
                     return
+                logger.info(
+                    "开始播放：%s（%.1f 秒，%s Hz）",
+                    Path(target).name,
+                    (len(samples) / float(play_rate)) if play_rate else 0.0,
+                    play_rate,
+                )
                 if on_started is not None:
                     try:
                         on_started()
@@ -450,12 +465,14 @@ class Player:
                     if token.stop_event.is_set():
                         return
                     # 设备可能在运行期间被切换或移除，刷新后再试一次。
+                    logger.warning("播放失败，刷新音频设备后重试", exc_info=True)
                     device, play_rate = self._prepare_output(samplerate)
                     samples = _resample(samples, samplerate, play_rate)
                     sd.play(samples, play_rate, device=device)
                     sd.wait()
             except Exception as exc:
                 error = str(exc) or exc.__class__.__name__
+                logger.warning("播放出错：%s", error)
             finally:
                 with self._lock:
                     if self._token is token:
