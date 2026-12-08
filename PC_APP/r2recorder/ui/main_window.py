@@ -116,6 +116,7 @@ class MainWindow(tk.Tk):
         self._tray_hint_shown = False
         self._sort_descending = False
         self._want_maximized = True
+        self._maximized_before_unmap = False
         self._active_category = RecordingCategory.CODING
         self._recording_category: RecordingCategory | None = None
         self._tab_buttons: dict[RecordingCategory, PillButton] = {}
@@ -427,6 +428,7 @@ class MainWindow(tk.Tk):
         self.bind("<F10>", self._on_f10_hotkey)
         self.bind("<Configure>", self._on_window_configure, add="+")
         self.bind("<Map>", self._on_window_map, add="+")
+        self.bind("<Unmap>", self._on_window_unmap, add="+")
 
     def _maximize_window(self) -> None:
         """默认以最大化状态打开窗口。"""
@@ -615,10 +617,33 @@ class MainWindow(tk.Tk):
         self._last_sync_request = now
         self.sync_manager.request_sync(notify=True)
 
+    def _on_window_unmap(self, event) -> None:
+        """窗口隐藏 / 最小化前记下是否最大化，供外部工具重新显示时还原。"""
+        if event.widget is not self or self._closed:
+            return
+        self._maximized_before_unmap = self._want_maximized
+
     def _on_window_map(self, event) -> None:
         if event.widget is not self or self._closed:
             return
         self._request_cloud_sync()
+        # RBTray 等托盘工具恢复隐藏的窗口时用的是 SW_RESTORE /
+        # SW_SHOWNORMAL，会把最大化的窗口显示成普通大小。如果隐藏前是
+        # 最大化，等这一轮事件处理完再重新最大化（延后到 idle，免得和
+        # 随后的普通大小 Configure 事件互相打架）。
+        if self._maximized_before_unmap:
+            self._maximized_before_unmap = False
+            self._want_maximized = True
+            self.after_idle(self._restore_zoomed_window)
+
+    def _restore_zoomed_window(self) -> None:
+        if self._closed:
+            return
+        try:
+            if self.state() == "normal":
+                self.state("zoomed")
+        except tk.TclError:
+            pass
 
     def _watch_window_state(self) -> None:
         """轮询窗口状态：从任务栏最小化恢复时 Windows 不一定触发 <Map>。"""
