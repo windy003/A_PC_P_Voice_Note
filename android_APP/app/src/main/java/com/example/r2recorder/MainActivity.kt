@@ -15,7 +15,6 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.GestureDetector
-import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -174,23 +173,6 @@ class MainActivity : AppCompatActivity(), RecordingAdapter.Callbacks {
                 return true
             }
         })
-    }
-
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (event?.isCtrlPressed == true) {
-            when (keyCode) {
-                KeyEvent.KEYCODE_PAGE_DOWN -> {
-                    switchCategory(1)
-                    return true
-                }
-
-                KeyEvent.KEYCODE_PAGE_UP -> {
-                    switchCategory(-1)
-                    return true
-                }
-            }
-        }
-        return super.onKeyDown(keyCode, event)
     }
 
     private fun switchCategory(step: Int) {
