@@ -350,6 +350,16 @@ def _refresh_portaudio() -> None:
         pass
 
 
+def _wasapi_settings():
+    """WASAPI 共享模式参数：自动转换格式/采样率，避免打开流失败。"""
+    if sd is None:
+        return None
+    try:
+        return sd.WasapiSettings(exclusive=False, auto_convert=True)
+    except Exception:
+        return None
+
+
 def _resample(samples, samplerate: int, target_rate: int):
     """线性插值重采样（语音足够用）。
 
@@ -378,6 +388,28 @@ def _resample(samples, samplerate: int, target_rate: int):
     return np.ascontiguousarray(result, dtype=array.dtype)
 
 
+# 蓝牙/节能音频端点闲置一段时间后会休眠：PortAudio 的流能正常写入，
+# 但声音会被送进尚未唤醒的端点，表现为“播放成功但没有声音”。
+# 解决办法是在同一个输出流里先播一小段静音，把端点唤醒后再放真正的内容。
+_PREROLL_IDLE_SECONDS = 120.0
+_PREROLL_COLD_SECONDS = 2.0
+_PREROLL_WARM_SECONDS = 0.2
+
+
+def _with_preroll(samples, samplerate: int, seconds: float):
+    """在音频开头插入一段静音，用于唤醒休眠的音频端点。"""
+    if np is None or seconds <= 0 or samplerate <= 0:
+        return samples
+    frames = int(round(seconds * samplerate))
+    if frames <= 0:
+        return samples
+    if samples.ndim > 1:
+        silence = np.zeros((frames, samples.shape[1]), dtype=samples.dtype)
+    else:
+        silence = np.zeros(frames, dtype=samples.dtype)
+    return np.concatenate((silence, samples), axis=0)
+
+
 class _Playback:
     __slots__ = ("path", "stop_event")
 
@@ -399,27 +431,62 @@ class Player:
         self._token: _Playback | None = None
         # 重新初始化 PortAudio 会关闭已打开的输入流，录音中不能刷新。
         self._can_refresh = can_refresh
+        self._last_play_mono: float | None = None
 
-    def _prepare_output(self, samplerate: int) -> tuple[int | None, int]:
-        """选择 WASAPI 默认输出设备，并把采样率对齐到设备混音格式。"""
+    def _prepare_output(self, samplerate: int) -> tuple[dict, int]:
+        """选择 WASAPI 默认输出设备，返回播放参数与目标采样率。"""
         if self._can_refresh is None or self._can_refresh():
             _refresh_portaudio()
         device = _wasapi_output_device()
         if device is None:
             logger.info("播放输出设备：未找到 WASAPI，使用系统默认设备")
-            return None, samplerate
+            return {}, samplerate
         try:
             info = sd.query_devices(device)
             device_rate = int(round(float(info["default_samplerate"])))
         except Exception:
-            return None, samplerate
+            return {}, samplerate
         logger.info(
             "播放输出设备：%s（WASAPI 设备 %s，混音采样率 %s Hz）",
             info["name"],
             device,
             device_rate,
         )
-        return device, device_rate if device_rate > 0 else samplerate
+        kwargs: dict = {"device": device, "latency": 0.1}
+        settings = _wasapi_settings()
+        if settings is not None:
+            kwargs["extra_settings"] = settings
+        return kwargs, device_rate if device_rate > 0 else samplerate
+
+    def _preroll_seconds(self) -> float:
+        """闲置越久，端点越可能休眠，需要更长的静音预热。"""
+        last = self._last_play_mono
+        if last is None or (time.monotonic() - last) > _PREROLL_IDLE_SECONDS:
+            return _PREROLL_COLD_SECONDS
+        return _PREROLL_WARM_SECONDS
+
+    def _play(
+        self,
+        samples,
+        samplerate: int,
+        token: _Playback,
+        preroll: float,
+        kwargs: dict,
+        on_started: Callable[[], None] | None,
+    ) -> None:
+        padded = _with_preroll(samples, samplerate, preroll)
+        sd.play(padded, samplerate, **kwargs)
+        # 先播静音预热，等真正的内容开始时再通知界面，进度条才不会提前跑。
+        if preroll > 0 and token.stop_event.wait(preroll):
+            return
+        if token.stop_event.is_set():
+            return
+        if on_started is not None:
+            try:
+                on_started()
+            except Exception:
+                pass
+        sd.wait()
 
     def play(
         self,
@@ -443,7 +510,7 @@ class Player:
                 samples, samplerate = load_audio(target, self._cache_dir)
                 if token.stop_event.is_set():
                     return
-                device, play_rate = self._prepare_output(samplerate)
+                kwargs, play_rate = self._prepare_output(samplerate)
                 samples = _resample(samples, samplerate, play_rate)
                 if token.stop_event.is_set():
                     return
@@ -453,27 +520,39 @@ class Player:
                     (len(samples) / float(play_rate)) if play_rate else 0.0,
                     play_rate,
                 )
-                if on_started is not None:
-                    try:
-                        on_started()
-                    except Exception:
-                        pass
+                preroll = self._preroll_seconds()
+                if preroll > 0:
+                    logger.info(
+                        "输出端点闲置较久，先静音预热 %.1f 秒再播放",
+                        preroll,
+                    )
                 try:
-                    sd.play(samples, play_rate, device=device)
-                    sd.wait()
+                    self._play(
+                        samples, play_rate, token, preroll, kwargs, on_started
+                    )
                 except sd.PortAudioError:
                     if token.stop_event.is_set():
                         return
-                    # 设备可能在运行期间被切换或移除，刷新后再试一次。
+                    # 设备可能在运行期间被切换或移除，释放后刷新再试一次。
                     logger.warning("播放失败，刷新音频设备后重试", exc_info=True)
-                    device, play_rate = self._prepare_output(samplerate)
+                    time.sleep(0.5)
+                    kwargs, play_rate = self._prepare_output(samplerate)
                     samples = _resample(samples, samplerate, play_rate)
-                    sd.play(samples, play_rate, device=device)
-                    sd.wait()
+                    self._play(
+                        samples,
+                        play_rate,
+                        token,
+                        max(preroll, _PREROLL_COLD_SECONDS),
+                        kwargs,
+                        on_started,
+                    )
             except Exception as exc:
                 error = str(exc) or exc.__class__.__name__
                 logger.warning("播放出错：%s", error)
             finally:
+                if error is None:
+                    # 只有正常播放过才认为端点已被唤醒。
+                    self._last_play_mono = time.monotonic()
                 with self._lock:
                     if self._token is token:
                         self._token = None
