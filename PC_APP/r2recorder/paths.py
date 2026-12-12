@@ -34,6 +34,8 @@ RECORDINGS_DIR = DATA_DIR / "recordings"
 META_PATH = DATA_DIR / "recordings.json"
 CACHE_DIR = DATA_DIR / "cache"
 LOG_PATH = DATA_DIR / "app.log"
+# 原生崩溃（堆损坏、访问冲突等）不会走 logging，用 faulthandler 单独记录。
+CRASH_LOG_PATH = DATA_DIR / "crash.log"
 
 
 def ensure_dirs() -> None:

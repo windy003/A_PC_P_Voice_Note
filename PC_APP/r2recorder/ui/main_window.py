@@ -1957,7 +1957,7 @@ class MainWindow(tk.Tk):
             except tk.TclError:
                 pass
             self._state_watch_id = None
-        self.player.stop()
+        self.player.close()
         self._stop_play_progress()
         self.uploader.stop()
         self.sync_manager.shutdown()

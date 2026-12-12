@@ -157,6 +157,7 @@ STT_LANGUAGE=zh
 | 录音元数据（含识别文字） | `data/recordings.json` |
 | 播放缓存 | `data/cache/` |
 | 日志 | `data/app.log` |
+| 崩溃日志（原生崩溃时各线程的调用栈） | `data/crash.log` |
 | 配置 | `.env` |
 
 可通过环境变量 `OSS_RECORDER_DATA_DIR` 把数据目录改到其它位置

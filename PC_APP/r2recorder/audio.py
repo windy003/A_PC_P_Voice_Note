@@ -33,6 +33,11 @@ _CREATE_NO_WINDOW = 0
 if sys.platform == "win32":
     _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+# PortAudio 的初始化 / 终止、流的打开与关闭都不能并发执行：Pa_Terminate()
+# 会释放设备对象，若此时还有流在用就会直接破坏进程堆。录音和播放共用这
+# 把锁，保证任何时刻只有一个线程在操作 PortAudio。
+_PA_LOCK = threading.RLock()
+
 
 class AudioError(Exception):
     pass
@@ -123,65 +128,78 @@ class Recorder:
                 "请在项目文件夹运行：pip install -r requirements.txt"
             )
 
-        with self._lock:
-            self._chunks = []
+        with _PA_LOCK:
+            if self.active:
+                return
+            with self._lock:
+                self._chunks = []
 
-        candidates = [44100]
-        try:
-            default_rate = int(round(float(sd.query_devices(kind="input")["default_samplerate"])))
-            if default_rate not in candidates:
-                candidates.append(default_rate)
-        except Exception:
-            pass
-
-        last_error: Exception | None = None
-        for samplerate in candidates:
-            stream = None
+            candidates = [44100]
             try:
-                stream = sd.InputStream(
-                    samplerate=samplerate,
-                    channels=1,
-                    dtype="int16",
-                    callback=self._callback,
+                default_rate = int(
+                    round(
+                        float(
+                            sd.query_devices(kind="input")["default_samplerate"]
+                        )
+                    )
                 )
-                stream.start()
-            except Exception as exc:
-                last_error = exc
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-                continue
+                if default_rate not in candidates:
+                    candidates.append(default_rate)
+            except Exception:
+                pass
 
-            self._stream = stream
-            self._samplerate = samplerate
-            self._start_mono = time.monotonic()
-            self._started_at_ms = int(time.time() * 1000)
-            self.active = True
-            return
+            last_error: Exception | None = None
+            for samplerate in candidates:
+                stream = None
+                try:
+                    stream = sd.InputStream(
+                        samplerate=samplerate,
+                        channels=1,
+                        dtype="int16",
+                        callback=self._callback,
+                    )
+                    stream.start()
+                except Exception as exc:
+                    last_error = exc
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                    continue
 
-        raise AudioError(
-            f"无法打开麦克风：{last_error}\n请检查系统麦克风权限或默认输入设备。"
-        )
+                self._stream = stream
+                self._samplerate = samplerate
+                self._start_mono = time.monotonic()
+                self._started_at_ms = int(time.time() * 1000)
+                self.active = True
+                return
+
+            raise AudioError(
+                f"无法打开麦克风：{last_error}\n请检查系统麦克风权限或默认输入设备。"
+            )
 
     def stop(self):
         """停止录音并返回 (int16 数组, 采样率, 时长毫秒)。"""
-        if not self.active:
-            return None, self._samplerate, 0
-        self.active = False
-        stream, self._stream = self._stream, None
-        try:
+        with _PA_LOCK:
+            if not self.active:
+                return None, self._samplerate, 0
+            self.active = False
+            stream, self._stream = self._stream, None
             if stream is not None:
-                stream.stop()
-                stream.close()
-        except Exception:
-            pass
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
-        duration_ms = max(0, int((time.monotonic() - self._start_mono) * 1000))
-        with self._lock:
-            chunks = self._chunks
-            self._chunks = []
+            duration_ms = max(0, int((time.monotonic() - self._start_mono) * 1000))
+            with self._lock:
+                chunks = self._chunks
+                self._chunks = []
 
         if not chunks:
             return None, self._samplerate, duration_ms
@@ -396,20 +414,6 @@ _PREROLL_COLD_SECONDS = 2.0
 _PREROLL_WARM_SECONDS = 0.2
 
 
-def _with_preroll(samples, samplerate: int, seconds: float):
-    """在音频开头插入一段静音，用于唤醒休眠的音频端点。"""
-    if np is None or seconds <= 0 or samplerate <= 0:
-        return samples
-    frames = int(round(seconds * samplerate))
-    if frames <= 0:
-        return samples
-    if samples.ndim > 1:
-        silence = np.zeros((frames, samples.shape[1]), dtype=samples.dtype)
-    else:
-        silence = np.zeros(frames, dtype=samples.dtype)
-    return np.concatenate((silence, samples), axis=0)
-
-
 class _Playback:
     __slots__ = ("path", "stop_event")
 
@@ -418,8 +422,18 @@ class _Playback:
         self.stop_event = threading.Event()
 
 
+_PLAY_CHUNK_SECONDS = 0.1
+
+
 class Player:
-    """同一时间只播放一条录音，通过 sounddevice 异步播放。"""
+    """同一时间只播放一条录音，由唯一的播放线程独占音频流。
+
+    sounddevice 的 ``play()`` / ``wait()`` / ``stop()`` 使用模块级全局状态：
+    ``stop()`` 会关闭当前流，而 ``wait()`` 结束时还会再关闭一次。以前播放
+    线程和界面线程会同时关闭同一个 PortAudio 流，导致进程堆损坏闪退
+    （Windows 事件 0xc0000374）。这里改为播放线程自己打开、写入、关闭
+    输出流，其他线程只通过事件请求停止，不再有跨线程的流操作。
+    """
 
     def __init__(
         self,
@@ -427,67 +441,22 @@ class Player:
         can_refresh: Callable[[], bool] | None = None,
     ):
         self._cache_dir = Path(cache_dir)
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
         self._token: _Playback | None = None
+        self._pending: (
+            tuple[_Playback, str, Callable[[str | None], None], Callable[[], None] | None]
+            | None
+        ) = None
+        self._closed = False
         # 重新初始化 PortAudio 会关闭已打开的输入流，录音中不能刷新。
         self._can_refresh = can_refresh
         self._last_play_mono: float | None = None
-
-    def _prepare_output(self, samplerate: int) -> tuple[dict, int]:
-        """选择 WASAPI 默认输出设备，返回播放参数与目标采样率。"""
-        if self._can_refresh is None or self._can_refresh():
-            _refresh_portaudio()
-        device = _wasapi_output_device()
-        if device is None:
-            logger.info("播放输出设备：未找到 WASAPI，使用系统默认设备")
-            return {}, samplerate
-        try:
-            info = sd.query_devices(device)
-            device_rate = int(round(float(info["default_samplerate"])))
-        except Exception:
-            return {}, samplerate
-        logger.info(
-            "播放输出设备：%s（WASAPI 设备 %s，混音采样率 %s Hz）",
-            info["name"],
-            device,
-            device_rate,
+        self._thread = threading.Thread(
+            target=self._run, name="oss-playback", daemon=True
         )
-        kwargs: dict = {"device": device, "latency": 0.1}
-        settings = _wasapi_settings()
-        if settings is not None:
-            kwargs["extra_settings"] = settings
-        return kwargs, device_rate if device_rate > 0 else samplerate
+        self._thread.start()
 
-    def _preroll_seconds(self) -> float:
-        """闲置越久，端点越可能休眠，需要更长的静音预热。"""
-        last = self._last_play_mono
-        if last is None or (time.monotonic() - last) > _PREROLL_IDLE_SECONDS:
-            return _PREROLL_COLD_SECONDS
-        return _PREROLL_WARM_SECONDS
-
-    def _play(
-        self,
-        samples,
-        samplerate: int,
-        token: _Playback,
-        preroll: float,
-        kwargs: dict,
-        on_started: Callable[[], None] | None,
-    ) -> None:
-        padded = _with_preroll(samples, samplerate, preroll)
-        sd.play(padded, samplerate, **kwargs)
-        # 先播静音预热，等真正的内容开始时再通知界面，进度条才不会提前跑。
-        if preroll > 0 and token.stop_event.wait(preroll):
-            return
-        if token.stop_event.is_set():
-            return
-        if on_started is not None:
-            try:
-                on_started()
-            except Exception:
-                pass
-        sd.wait()
-
+    # ------------------------------------------------------------------ 对外
     def play(
         self,
         path: str | Path,
@@ -496,56 +465,50 @@ class Player:
     ) -> None:
         if not AUDIO_AVAILABLE:
             raise AudioError("缺少音频库 sounddevice / numpy，无法播放")
-        self.stop()
-        target = str(Path(path))
-        token = _Playback(target)
-        with self._lock:
-            self._token = token
+        token = _Playback(str(Path(path)))
+        with self._cond:
+            if self._closed:
+                raise AudioError("播放器已关闭")
+            # 正在播放的请求立即作废，播放线程会在下一个数据块处退出。
+            if self._token is not None:
+                self._token.stop_event.set()
+            self._pending = (token, token.path, on_finished, on_started)
+            self._cond.notify()
 
-        def run() -> None:
+    def stop(self) -> None:
+        """请求停止播放，不直接操作音频流。"""
+        with self._cond:
+            if self._token is not None:
+                self._token.stop_event.set()
+            self._pending = None
+
+    def close(self, timeout: float = 2.0) -> None:
+        """停止播放并等待播放线程关闭音频流，退出前调用。"""
+        with self._cond:
+            self._closed = True
+            if self._token is not None:
+                self._token.stop_event.set()
+            self._pending = None
+            self._cond.notify_all()
+        thread = self._thread
+        if thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    # ------------------------------------------------------------------ 线程
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None and not self._closed:
+                    self._cond.wait()
+                if self._closed and self._pending is None:
+                    return
+                token, target, on_finished, on_started = self._pending
+                self._pending = None
+                self._token = token
+
             error: str | None = None
             try:
-                if token.stop_event.is_set():
-                    return
-                samples, samplerate = load_audio(target, self._cache_dir)
-                if token.stop_event.is_set():
-                    return
-                kwargs, play_rate = self._prepare_output(samplerate)
-                samples = _resample(samples, samplerate, play_rate)
-                if token.stop_event.is_set():
-                    return
-                logger.info(
-                    "开始播放：%s（%.1f 秒，%s Hz）",
-                    Path(target).name,
-                    (len(samples) / float(play_rate)) if play_rate else 0.0,
-                    play_rate,
-                )
-                preroll = self._preroll_seconds()
-                if preroll > 0:
-                    logger.info(
-                        "输出端点闲置较久，先静音预热 %.1f 秒再播放",
-                        preroll,
-                    )
-                try:
-                    self._play(
-                        samples, play_rate, token, preroll, kwargs, on_started
-                    )
-                except sd.PortAudioError:
-                    if token.stop_event.is_set():
-                        return
-                    # 设备可能在运行期间被切换或移除，释放后刷新再试一次。
-                    logger.warning("播放失败，刷新音频设备后重试", exc_info=True)
-                    time.sleep(0.5)
-                    kwargs, play_rate = self._prepare_output(samplerate)
-                    samples = _resample(samples, samplerate, play_rate)
-                    self._play(
-                        samples,
-                        play_rate,
-                        token,
-                        max(preroll, _PREROLL_COLD_SECONDS),
-                        kwargs,
-                        on_started,
-                    )
+                self._play_file(token, target, on_started)
             except Exception as exc:
                 error = str(exc) or exc.__class__.__name__
                 logger.warning("播放出错：%s", error)
@@ -553,7 +516,7 @@ class Player:
                 if error is None:
                     # 只有正常播放过才认为端点已被唤醒。
                     self._last_play_mono = time.monotonic()
-                with self._lock:
+                with self._cond:
                     if self._token is token:
                         self._token = None
                 try:
@@ -561,16 +524,143 @@ class Player:
                 except Exception:
                     pass
 
-        threading.Thread(target=run, name="oss-playback", daemon=True).start()
-
-    def stop(self) -> None:
-        with self._lock:
-            token = self._token
-            self._token = None
-        if token is not None:
-            token.stop_event.set()
+    def _play_file(
+        self,
+        token: _Playback,
+        target: str,
+        on_started: Callable[[], None] | None,
+    ) -> None:
+        samples, samplerate = load_audio(target, self._cache_dir)
+        if token.stop_event.is_set():
+            return
+        kwargs, play_rate = self._prepare_output(samplerate)
+        samples = _resample(samples, samplerate, play_rate)
+        if token.stop_event.is_set():
+            return
+        logger.info(
+            "开始播放：%s（%.1f 秒，%s Hz）",
+            Path(target).name,
+            (len(samples) / float(play_rate)) if play_rate else 0.0,
+            play_rate,
+        )
+        preroll = self._preroll_seconds()
+        if preroll > 0:
+            logger.info("输出端点闲置较久，先静音预热 %.1f 秒再播放", preroll)
         try:
-            if AUDIO_AVAILABLE:
-                sd.stop()
-        except Exception:
-            pass
+            self._stream_out(
+                samples, play_rate, token, preroll, kwargs, on_started
+            )
+        except sd.PortAudioError:
+            if token.stop_event.is_set():
+                return
+            # 设备可能在运行期间被切换或移除，释放后刷新再试一次。
+            logger.warning("播放失败，刷新音频设备后重试", exc_info=True)
+            time.sleep(0.5)
+            kwargs, play_rate = self._prepare_output(samplerate)
+            samples = _resample(samples, samplerate, play_rate)
+            if token.stop_event.is_set():
+                return
+            self._stream_out(
+                samples,
+                play_rate,
+                token,
+                max(preroll, _PREROLL_COLD_SECONDS),
+                kwargs,
+                on_started,
+            )
+
+    def _prepare_output(self, samplerate: int) -> tuple[dict, int]:
+        """选择 WASAPI 默认输出设备，返回播放参数与目标采样率。"""
+        with _PA_LOCK:
+            if self._can_refresh is None or self._can_refresh():
+                _refresh_portaudio()
+            device = _wasapi_output_device()
+            if device is None:
+                logger.info("播放输出设备：未找到 WASAPI，使用系统默认设备")
+                return {}, samplerate
+            try:
+                info = sd.query_devices(device)
+                device_rate = int(round(float(info["default_samplerate"])))
+            except Exception:
+                return {}, samplerate
+            logger.info(
+                "播放输出设备：%s（WASAPI 设备 %s，混音采样率 %s Hz）",
+                info["name"],
+                device,
+                device_rate,
+            )
+            kwargs: dict = {"device": device, "latency": 0.1}
+            settings = _wasapi_settings()
+            if settings is not None:
+                kwargs["extra_settings"] = settings
+            return kwargs, device_rate if device_rate > 0 else samplerate
+
+    def _preroll_seconds(self) -> float:
+        """闲置越久，端点越可能休眠，需要更长的静音预热。"""
+        last = self._last_play_mono
+        if last is None or (time.monotonic() - last) > _PREROLL_IDLE_SECONDS:
+            return _PREROLL_COLD_SECONDS
+        return _PREROLL_WARM_SECONDS
+
+    def _stream_out(
+        self,
+        samples,
+        samplerate: int,
+        token: _Playback,
+        preroll: float,
+        kwargs: dict,
+        on_started: Callable[[], None] | None,
+    ) -> None:
+        """播放线程独占输出流：只在这里打开、写入和关闭它。"""
+        channels = 1 if samples.ndim == 1 else int(samples.shape[1])
+        chunk = max(256, int(round(samplerate * _PLAY_CHUNK_SECONDS)))
+        stream = None
+        try:
+            with _PA_LOCK:
+                if token.stop_event.is_set():
+                    return
+                stream = sd.OutputStream(
+                    samplerate=samplerate,
+                    channels=channels,
+                    dtype="int16",
+                    **kwargs,
+                )
+                stream.start()
+
+            # 先写一段静音预热，把休眠的蓝牙/节能端点唤醒；每写完一小块
+            # 就检查一次停止请求，避免界面操作要等到整段音频播完。
+            silence_left = max(0, int(round(preroll * samplerate)))
+            while silence_left > 0 and not token.stop_event.is_set():
+                frames = min(chunk, silence_left)
+                stream.write(np.zeros((frames, channels), dtype="int16"))
+                silence_left -= frames
+            if token.stop_event.is_set():
+                return
+
+            # 静音预热结束后再通知界面，进度条才不会提前跑。
+            if on_started is not None:
+                try:
+                    on_started()
+                except Exception:
+                    pass
+
+            position = 0
+            total = int(samples.shape[0])
+            while position < total and not token.stop_event.is_set():
+                block = samples[position:position + chunk]
+                block = np.ascontiguousarray(block, dtype="int16")
+                if block.ndim < 2:
+                    block = block.reshape(-1, 1)
+                stream.write(block)
+                position += block.shape[0]
+        finally:
+            with _PA_LOCK:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                    except Exception:
+                        pass
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
