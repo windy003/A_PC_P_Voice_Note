@@ -30,6 +30,10 @@
     <string name="recording_notification_text">点击停止并保存</string>
     <string name="recording_notification_stop">停止</string>
 
+    <string name="tile_label">OSS录音</string>
+    <string name="tile_subtitle_idle">代码录音</string>
+    <string name="tile_subtitle_recording">正在录音</string>
+
     <string name="config_missing_title">尚未配置阿里云 OSS</string>
     <string name="config_missing_desc">录音会保存在本机，配置后才能上传。</string>
     <string name="config_action">去配置</string>

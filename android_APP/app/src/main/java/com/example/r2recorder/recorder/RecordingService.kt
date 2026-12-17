@@ -70,6 +70,7 @@ class RecordingService : Service() {
         ) {
             Toasts.show(this, getString(R.string.record_permission_denied))
             RecorderState.idle()
+            RecordingTileService.requestUpdate(this)
             stopSelf()
             return
         }
@@ -101,6 +102,7 @@ class RecordingService : Service() {
             startedAtElapsed = SystemClock.elapsedRealtime()
             recording = true
             RecorderState.start(startedAtElapsed, file.name, category)
+            RecordingTileService.requestUpdate(this)
         } catch (e: Exception) {
             recorder?.release()
             recorder = null
@@ -109,6 +111,7 @@ class RecordingService : Service() {
             recording = false
             currentCategory = RecordingCategory.CODING
             RecorderState.idle()
+            RecordingTileService.requestUpdate(this)
             stopForeground(STOP_FOREGROUND_REMOVE)
             Toasts.show(
                 this,
@@ -183,6 +186,7 @@ class RecordingService : Service() {
         }
 
         RecorderState.idle()
+        RecordingTileService.requestUpdate(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
