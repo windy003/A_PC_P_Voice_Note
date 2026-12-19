@@ -24,4 +24,12 @@
         <item name="android:navigationBarColor">@color/status_bar_color</item>
         <item name="android:windowBackground">@color/md_theme_surface</item>
     </style>
+
+    <style name="Theme.R2Recorder.Transparent" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
 </resources>

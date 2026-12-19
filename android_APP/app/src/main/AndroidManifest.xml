@@ -35,6 +35,14 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".recorder.TileStartActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.R2Recorder.Transparent" />
+
         <service
             android:name=".recorder.RecordingService"
             android:exported="false"

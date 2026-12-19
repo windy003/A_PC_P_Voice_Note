@@ -1,6 +1,7 @@
 package com.example.r2recorder.recorder
 
 import android.Manifest
+import android.app.Dialog
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
@@ -22,6 +23,11 @@ import com.example.r2recorder.util.Toasts
  * 快捷设置磁贴：高亮时表示正在录音，点击高亮开始“代码录音”，再次点击取消高亮并停止录音。
  */
 class RecordingTileService : TileService() {
+
+    private var startAttempt = 0
+
+    /** 用于在 dialog.show() 之后跳过后面的收起通知面板逻辑。 */
+    private class ShadeKeptException : RuntimeException()
 
     override fun onTileAdded() {
         super.onTileAdded()
@@ -70,31 +76,104 @@ class RecordingTileService : TileService() {
             openMainActivity()
             return
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Android 14+ 禁止在后台启动麦克风前台服务（磁贴点击不算前台）。
+            // 先尝试借助磁贴对话框窗口让应用短暂回到前台，这样不会收起通知面板；
+            // 若系统不认可，再退回透明中转页（会收起面板）。
+            if (startRecordingViaDialog()) {
+                updateTile(isRecording = true)
+                scheduleTrampolineFallback()
+            } else {
+                launchTrampoline()
+            }
+            return
+        }
+        try {
+            startRecordingService(fromDialog = false)
+            // 立即高亮，服务真正开始录音后会再次刷新确认。
+            updateTile(isRecording = true)
+        } catch (e: Exception) {
+            showStartErrorAndOpenApp(e)
+        }
+    }
+
+    /**
+     * 借助 TileService.showDialog 的对话框窗口让应用短暂处于前台，
+     * 在对话框显示回调里启动前台服务。Dialog.show() 之后 TileService 会通知系统收起面板，
+     * 这里抛出异常跳过那一步，通知面板保持展开。
+     */
+    private fun startRecordingViaDialog(): Boolean {
+        var shown = false
+        val dialog = object : Dialog(this) {
+            override fun show() {
+                super.show()
+                shown = true
+                throw ShadeKeptException()
+            }
+        }
+        dialog.setOnShowListener {
+            dialog.cancel()
+            startRecordingService(fromDialog = true)
+        }
+        return try {
+            showDialog(dialog)
+            shown
+        } catch (_: ShadeKeptException) {
+            shown
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun startRecordingService(fromDialog: Boolean) {
         val intent = Intent(this, RecordingService::class.java)
             .setAction(RecordingService.ACTION_START)
             .putExtra(
                 RecordingService.EXTRA_CATEGORY,
                 RecordingCategory.CODING.storageValue
             )
+            .putExtra(RecordingService.EXTRA_FROM_TILE, true)
+            .putExtra(RecordingService.EXTRA_SUPPRESS_START_ERROR, fromDialog)
         try {
             ContextCompat.startForegroundService(this, intent)
-            // 立即高亮，服务真正开始录音后会再次刷新确认。
-            updateTile(isRecording = true)
         } catch (e: Exception) {
-            updateTile(isRecording = false)
-            Toasts.show(
-                this,
-                getString(
-                    R.string.record_start_failed,
-                    e.message ?: getString(R.string.unknown_error)
-                ),
-                long = true
-            )
-            openMainActivity()
+            if (!fromDialog) throw e
         }
     }
 
+    private fun scheduleTrampolineFallback() {
+        val attempt = ++startAttempt
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (attempt != startAttempt) return@postDelayed
+            if (RecorderState.state.value.isRecording) return@postDelayed
+            launchTrampoline()
+        }, 500)
+    }
+
+    private fun launchTrampoline() {
+        try {
+            launchTileStartActivity()
+            updateTile(isRecording = true)
+        } catch (e: Exception) {
+            showStartErrorAndOpenApp(e)
+        }
+    }
+
+    private fun showStartErrorAndOpenApp(e: Exception) {
+        updateTile(isRecording = false)
+        Toasts.show(
+            this,
+            getString(
+                R.string.record_start_failed,
+                e.message ?: getString(R.string.unknown_error)
+            ),
+            long = true
+        )
+        openMainActivity()
+    }
+
     private fun stopRecording() {
+        startAttempt++
         try {
             startService(
                 Intent(this, RecordingService::class.java)
@@ -103,6 +182,27 @@ class RecordingTileService : TileService() {
             updateTile(isRecording = false)
         } catch (e: Exception) {
             Toasts.show(this, getString(R.string.record_save_failed))
+        }
+    }
+
+    private fun launchTileStartActivity() {
+        val intent = Intent(this, TileStartActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .putExtra(
+                RecordingService.EXTRA_CATEGORY,
+                RecordingCategory.CODING.storageValue
+            )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val pendingIntent = PendingIntent.getActivity(
+                this,
+                3,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            startActivityAndCollapse(pendingIntent)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(intent)
         }
     }
 

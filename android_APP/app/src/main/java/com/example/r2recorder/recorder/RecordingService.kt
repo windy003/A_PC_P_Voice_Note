@@ -52,7 +52,9 @@ class RecordingService : Service() {
             ACTION_START -> startRecording(
                 RecordingCategory.fromStorage(
                     intent?.getStringExtra(EXTRA_CATEGORY)
-                )
+                ),
+                fromTile = intent?.getBooleanExtra(EXTRA_FROM_TILE, false) == true,
+                suppressStartError = intent?.getBooleanExtra(EXTRA_SUPPRESS_START_ERROR, false) == true
             )
             ACTION_STOP -> finishRecording()
             else -> if (!recording) stopSelf()
@@ -60,7 +62,11 @@ class RecordingService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startRecording(category: RecordingCategory) {
+    private fun startRecording(
+        category: RecordingCategory,
+        fromTile: Boolean = false,
+        suppressStartError: Boolean = false
+    ) {
         if (recording) return
         currentCategory = category
         CategorySelection.active = category
@@ -79,14 +85,18 @@ class RecordingService : Service() {
         try {
             startForegroundInternal(startedAtWallClock, category)
         } catch (e: Exception) {
-            Toasts.show(
-                this,
-                getString(
-                    R.string.record_start_failed,
-                    e.message ?: getString(R.string.unknown_error)
-                ),
-                long = true
-            )
+            if (!suppressStartError) {
+                Toasts.show(
+                    this,
+                    getString(
+                        R.string.record_start_failed,
+                        e.message ?: getString(R.string.unknown_error)
+                    ),
+                    long = true
+                )
+            }
+            RecorderState.idle()
+            RecordingTileService.requestUpdate(this)
             stopSelf()
             return
         }
@@ -103,6 +113,9 @@ class RecordingService : Service() {
             recording = true
             RecorderState.start(startedAtElapsed, file.name, category)
             RecordingTileService.requestUpdate(this)
+            if (fromTile) {
+                Toasts.show(this, getString(R.string.record_started))
+            }
         } catch (e: Exception) {
             recorder?.release()
             recorder = null
@@ -290,6 +303,8 @@ class RecordingService : Service() {
         const val ACTION_START = "com.example.r2recorder.action.START_RECORDING"
         const val ACTION_STOP = "com.example.r2recorder.action.STOP_RECORDING"
         const val EXTRA_CATEGORY = "extra_category"
+        const val EXTRA_FROM_TILE = "extra_from_tile"
+        const val EXTRA_SUPPRESS_START_ERROR = "extra_suppress_start_error"
         const val CHANNEL_ID = "recording"
         private const val NOTIFICATION_ID = 1001
 

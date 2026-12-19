@@ -14,6 +14,7 @@
     <string name="record_starting">正在启动…</string>
     <string name="record_hint">录音将以 M4A（AAC）格式保存在本机，成功后自动上传到阿里云 OSS。生活录音会上传到 non-coding 文件夹。</string>
     <string name="record_permission_denied">需要麦克风权限才能录音</string>
+    <string name="record_started">已开始录音</string>
     <string name="record_start_failed">无法开始录音：%1$s</string>
     <string name="record_too_short">录音时间太短，已丢弃</string>
     <string name="record_saved">录音已保存</string>
